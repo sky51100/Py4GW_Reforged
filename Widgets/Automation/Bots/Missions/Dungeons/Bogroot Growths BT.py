@@ -407,24 +407,44 @@ def _runtime_restock_node() -> BehaviorTree:
 
 
 def UseAvailableSummoningStone(level_key: str) -> BehaviorTree:
-    """Use one summoning stone on every active account for the current dungeon level."""
-    def _build(_node: BehaviorTree.Node) -> BehaviorTree:
-        if not _use_summoning_stone or not _consumables_allowed():
-            return BT.Succeeder("SummoningStoneDisabled")
-        recipients = _inventory_recipient_emails()
-        if not recipients:
-            return BT.Succeeder("NoSummoningStoneRecipients")
-        return BTShared.SendAndWait(
-            command=SharedCommandType.UseSummoningStone,
-            recipients=recipients,
-            include_self=True,
-            refs_blackboard_key=f"bogroot_summoning_stone_{level_key}_refs",
-            timeout_ms=10_000,
-            poll_interval_ms=100,
-            log=True,
-        )
-    return BT.Subtree(name="Use Summoning Stone On All Accounts", subtree_fn=_build)
+    """Broadcast a best-effort summon request to every active account.
 
+    This is deliberately fire-and-forget. A receiver may already have an active
+    summon, have summoning sickness, or have no usable stone; none of those cases
+    is allowed to block the dungeon planner.
+    """
+
+    def _dispatch(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+        if not _use_summoning_stone or not _consumables_allowed():
+            return BehaviorTree.NodeState.SUCCESS
+
+        sender_email = str(Player.GetAccountEmail() or "").strip()
+        recipients = _inventory_recipient_emails()
+        if not sender_email or not recipients:
+            return BehaviorTree.NodeState.SUCCESS
+
+        for receiver_email in recipients:
+            try:
+                GLOBAL_CACHE.ShMem.SendMessage(
+                    sender_email,
+                    receiver_email,
+                    SharedCommandType.UseSummoningStone,
+                    (0.0, 0.0, 0.0, 0.0),
+                    ("", "", "", ""),
+                )
+            except Exception:
+                # Optional consumable: failure on one account must not stall all.
+                continue
+
+        return BehaviorTree.NodeState.SUCCESS
+
+    return BehaviorTree(
+        BehaviorTree.ActionNode(
+            name=f"Use Summoning Stone {level_key} (Non Blocking)",
+            action_fn=_dispatch,
+            aftercast_ms=0,
+        )
+    )
 
 
 def _draw_run_config() -> None:
@@ -1871,6 +1891,8 @@ def OpenFinalChest() -> BehaviorTree:
     return BT.Sequence(
         name="Open Bogroot Final Chest",
         children=[
+            BT.Move(BOGROOT_CHEST_POSITION, pause_on_combat=False, log=False),
+            BT.Wait(2_000),
             BT.MoveAndInteractWithGadget(
                 pos=BOGROOT_CHEST_POSITION,
                 search_distance=700.0,
@@ -1883,12 +1905,21 @@ def OpenFinalChest() -> BehaviorTree:
                 include_self=True,
                 log=True,
             ),
+            BT.LootItems(distance=Range.Spirit.value),
             _inventory_statistics_node(after_chest=True),
             _record_run_end_node(),
+            BT.Wait(5_000),
         ],
     )
 
 def ExitBogrootLevel1ToSparkfly() -> BehaviorTree:
+    """Leave Level 1 through the same entry-side portal used from Sparkfly.
+
+    The reset entry starts at the Sparkfly-side spawn.  Rather than hard-code a
+    portal coordinate, build an exit point dynamically by extending the vector
+    from the first Deldrimor blessing back through the current spawn position.
+    This keeps the reset tied to the actual entry spawn if the coordinate shifts.
+    """
 
     def _build(_node: BehaviorTree.Node) -> BehaviorTree:
         player_x, player_y = Player.GetXY()
@@ -1938,6 +1969,10 @@ def CollectRewardAndReturnToSparkfly(end_countdown_timeout_ms: int = 190_000) ->
     reward_collected_inside = BT.Sequence(
         name="Collect Tekks Reward Inside Dungeon",
         children=[
+            # Do not gate the lookup behind IsQuestState('complete').  As in
+            # Shards of Orr, the mirrored quest state can lag immediately after
+            # the boss/chest.  Tekks presence + WaitForQuestCleared is the source
+            # of truth for a successful inside reward.
             BT.IsCurrentMap(map_id=BOGROOT_LEVEL_2, log=True),
             BT.Move(Vec2f(14079.80, -17776.0), pause_on_combat=False, log=False),
             BT.LogMessage(

@@ -2006,23 +2006,44 @@ def StartupInventoryCheck() -> BehaviorTree:
 
 
 def _summoning_stone() -> BehaviorTree:
-    def _build(_node: BehaviorTree.Node) -> BehaviorTree:
+    """Broadcast a best-effort summoning-stone request without blocking the run.
+
+    Each account handles its own active summon / sickness / inventory state.
+    The BT never waits for an acknowledgement: an already-active summon must not
+    stall the next dungeon step.
+    """
+
+    def _dispatch(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
         if not _use_summoning_stone or not _consumables_allowed():
-            return BT.Succeeder('Summoning Stone Disabled')
+            return BehaviorTree.NodeState.SUCCESS
 
-        # Each receiver owns its inventory selection and summon/sickness checks.
-        # Include the leader in the same dispatch; do not also consume locally.
-        return BTShared.SendAndWait(
-            command=SharedCommandType.UseSummoningStone,
-            recipients=_inventory_recipient_emails(),
-            include_self=True,
-            refs_blackboard_key='voltaic_summoning_stone_refs',
-            timeout_ms=10_000,
-            poll_interval_ms=100,
-            log=True,
+        sender_email = str(Player.GetAccountEmail() or "").strip()
+        recipients = _inventory_recipient_emails()
+        if not sender_email or not recipients:
+            return BehaviorTree.NodeState.SUCCESS
+
+        for receiver_email in recipients:
+            try:
+                GLOBAL_CACHE.ShMem.SendMessage(
+                    sender_email,
+                    receiver_email,
+                    SharedCommandType.UseSummoningStone,
+                    (0.0, 0.0, 0.0, 0.0),
+                    ("", "", "", ""),
+                )
+            except Exception:
+                # Summoning stones are optional/best-effort. Never block the run.
+                continue
+
+        return BehaviorTree.NodeState.SUCCESS
+
+    return BehaviorTree(
+        BehaviorTree.ActionNode(
+            name="Use Summoning Stone (Non Blocking)",
+            action_fn=_dispatch,
+            aftercast_ms=0,
         )
-
-    return BT.Subtree('Use Summoning Stone', _build)
+    )
 
 
 def _conset() -> BehaviorTree:

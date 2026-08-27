@@ -588,23 +588,45 @@ def _repeat_until_success(
 
 
 def UseAvailableSummoningStone(level_key: str) -> BehaviorTree:
-    """Use one summoning stone on every active account for the current dungeon level."""
-    def _build(_node: BehaviorTree.Node) -> BehaviorTree:
+    """Broadcast a best-effort summon request to every active account.
+
+    This is deliberately fire-and-forget. A receiver may already have an active
+    summon, have summoning sickness, or have no usable stone; none of those cases
+    is allowed to block the dungeon planner.
+    """
+
+    def _dispatch(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
         if not _use_summoning_stone or not _consumables_allowed():
-            return BT.Succeeder("SummoningStoneDisabled")
+            return BehaviorTree.NodeState.SUCCESS
+
+        sender_email = str(Player.GetAccountEmail() or "").strip()
         recipients = _inventory_recipient_emails()
-        if not recipients:
-            return BT.Succeeder("NoSummoningStoneRecipients")
-        return BTShared.SendAndWait(
-            command=SharedCommandType.UseSummoningStone,
-            recipients=recipients,
-            include_self=True,
-            refs_blackboard_key=f"oola_summoning_stone_{level_key}_refs",
-            timeout_ms=10_000,
-            poll_interval_ms=100,
-            log=True,
+        if not sender_email or not recipients:
+            return BehaviorTree.NodeState.SUCCESS
+
+        for receiver_email in recipients:
+            try:
+                GLOBAL_CACHE.ShMem.SendMessage(
+                    sender_email,
+                    receiver_email,
+                    SharedCommandType.UseSummoningStone,
+                    (0.0, 0.0, 0.0, 0.0),
+                    ("", "", "", ""),
+                )
+            except Exception:
+                # Optional consumable: failure on one account must not stall all.
+                continue
+
+        return BehaviorTree.NodeState.SUCCESS
+
+    return BehaviorTree(
+        BehaviorTree.ActionNode(
+            name=f"Use Summoning Stone {level_key} (Non Blocking)",
+            action_fn=_dispatch,
+            aftercast_ms=0,
         )
-    return BT.Subtree(name="Use Summoning Stone On All Accounts", subtree_fn=_build)
+    )
+
 
 def _agent_player_number_or_model_id(agent_id: int) -> int:
     """Return the living agent PlayerNumber/ModelID used by Guild Wars NPCs."""
