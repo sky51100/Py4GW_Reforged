@@ -9,7 +9,7 @@ from Py4GWCoreLib.BottingTree import BottingTree
 from Py4GWCoreLib.ImGui_src.types import Alignment
 from Py4GWCoreLib.py4gwcorelib_src.Color import Color
 from Py4GWCoreLib.py4gwcorelib_src.Settings import Settings
-from Py4GWCoreLib import Agent, GLOBAL_CACHE, AgentArray, Map, Player, SharedCommandType, Inventory, ImGui
+from Py4GWCoreLib import Agent, GLOBAL_CACHE, AgentArray, Map, Party, Player, SharedCommandType, Inventory, ImGui
 from Py4GWCoreLib.enums_src.GameData_enums import Range
 from Py4GWCoreLib.enums_src.Model_enums import ModelID
 from Py4GWCoreLib.native_src.internals.types import Vec2f
@@ -143,7 +143,6 @@ _activate_conset = True
 _restock_pcons = True
 _activate_pcons = True
 _use_summoning_stone = True
-_auto_loot = True
 _keep_torch_for_caster = True
 _inventory_maintenance_enabled = True
 _inventory_min_free_slots = 5
@@ -266,7 +265,6 @@ def _load_settings() -> None:
     global _settings_loaded
     global _use_hard_mode, _restock_conset, _activate_conset
     global _restock_pcons, _activate_pcons, _use_summoning_stone
-    global _auto_loot, _runtime_looting_enabled
     global _keep_torch_for_caster
     global _inventory_maintenance_enabled
     global _inventory_min_free_slots
@@ -283,8 +281,6 @@ def _load_settings() -> None:
     _restock_pcons = _settings_ini.get_bool(_SETTINGS_SECTION, "RestockPcons", True)
     _activate_pcons = _settings_ini.get_bool(_SETTINGS_SECTION, "ActivatePcons", True)
     _use_summoning_stone = _settings_ini.get_bool(_SETTINGS_SECTION, "UseSummoningStone", True)
-    _auto_loot = _settings_ini.get_bool(_SETTINGS_SECTION, "AutoLoot", True)
-    _runtime_looting_enabled = _auto_loot
     _keep_torch_for_caster = _settings_ini.get_bool(_SETTINGS_SECTION, 'KeepTorchForCaster', True)
     _inventory_maintenance_enabled = _settings_ini.get_bool(_SETTINGS_SECTION, 'InventoryMaintenanceEnabled', True)
     _inventory_min_free_slots = max(0, _settings_ini.get_int(_SETTINGS_SECTION, 'InventoryMinFreeSlots', 5))
@@ -301,7 +297,6 @@ def _save_settings() -> None:
     _settings_ini.set(_SETTINGS_SECTION, "RestockPcons", _restock_pcons)
     _settings_ini.set(_SETTINGS_SECTION, "ActivatePcons", _activate_pcons)
     _settings_ini.set(_SETTINGS_SECTION, "UseSummoningStone", _use_summoning_stone)
-    _settings_ini.set(_SETTINGS_SECTION, "AutoLoot", _auto_loot)
     _settings_ini.set(_SETTINGS_SECTION, 'KeepTorchForCaster', _keep_torch_for_caster)
     _settings_ini.set(_SETTINGS_SECTION, 'InventoryMaintenanceEnabled', _inventory_maintenance_enabled)
     _settings_ini.set(_SETTINGS_SECTION, 'InventoryMinFreeSlots', _inventory_min_free_slots)
@@ -457,7 +452,6 @@ def _configure_runtime_upkeeps(*, consumables_enabled: bool | None = None, looti
         resurrection_scroll=True,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=enabled_consumables,
-        enable_party_wipe_recovery=True,
         heroai_state_logging=False,
     )
     _configured_consumable_upkeeps = enabled_consumables
@@ -492,7 +486,7 @@ def _draw_run_config() -> None:
     global _use_hard_mode
     global _restock_conset, _activate_conset
     global _restock_pcons, _activate_pcons
-    global _use_summoning_stone, _auto_loot
+    global _use_summoning_stone
     global _keep_torch_for_caster, _drop_torch_for_combat
     global _inventory_maintenance_enabled
     global _inventory_min_free_slots
@@ -547,14 +541,6 @@ def _draw_run_config() -> None:
     if value != _use_summoning_stone:
         _use_summoning_stone = value
         changed = True
-
-    PyImGui.separator()
-    PyImGui.text("Loot")
-
-    value = PyImGui.checkbox('Auto loot', _auto_loot)
-    if value != _auto_loot:
-        _auto_loot = value
-        changed = True
         upkeep_changed = True
 
     PyImGui.separator()
@@ -599,7 +585,7 @@ def _draw_run_config() -> None:
         _save_settings()
 
     if upkeep_changed:
-        _configure_runtime_upkeeps(looting_enabled=_auto_loot)
+        _configure_runtime_upkeeps()
 
 
 def _runtime_difficulty_node() -> BehaviorTree:
@@ -2165,45 +2151,24 @@ def PickupTorch() -> BehaviorTree:
 
     return BehaviorTree(BehaviorTree.ActionNode(name='PickupTorch', action_fn=_pickup_torch_step, aftercast_ms=0))
 
-def UseAvailableSummoningStone(level_key: str) -> BehaviorTree:
-    """Broadcast a best-effort summon request to every active account.
+def UseAvailableSummoningStone() -> BehaviorTree:
+    """
+    Use the first available summoning stone once.
 
-    This is deliberately fire-and-forget. A receiver may already have an active
-    summon, have summoning sickness, or have no usable stone; none of those cases
-    is allowed to block the dungeon planner.
+    Summoning stones are handled as one-shot consumables and are therefore
+    kept outside the continuous consumable upkeep service.
     """
 
-    def _dispatch(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+    def _build(_node: BehaviorTree.Node) -> BehaviorTree:
         if not _use_summoning_stone or not _consumables_allowed():
-            return BehaviorTree.NodeState.SUCCESS
-
-        sender_email = str(Player.GetAccountEmail() or "").strip()
-        recipients = _inventory_recipient_emails()
-        if not sender_email or not recipients:
-            return BehaviorTree.NodeState.SUCCESS
-
-        for receiver_email in recipients:
-            try:
-                GLOBAL_CACHE.ShMem.SendMessage(
-                    sender_email,
-                    receiver_email,
-                    SharedCommandType.UseSummoningStone,
-                    (0.0, 0.0, 0.0, 0.0),
-                    ("", "", "", ""),
-                )
-            except Exception:
-                # Optional consumable: failure on one account must not stall all.
-                continue
-
-        return BehaviorTree.NodeState.SUCCESS
-
-    return BehaviorTree(
-        BehaviorTree.ActionNode(
-            name=f"Use Summoning Stone {level_key} (Non Blocking)",
-            action_fn=_dispatch,
-            aftercast_ms=0,
+            return BT.Succeeder('SummoningStoneDisabled')
+        return BT.Selector(
+            name='Use Available Summoning Stone',
+            children=[BTItems.UseConsumable(int(model_id)) for model_id in SUMMON_MODEL_IDS]
+            + [BT.Succeeder('NoSummoningStoneAvailable')],
         )
-    )
+
+    return BT.Subtree(name='Use Summoning Stone In Dungeon', subtree_fn=_build)
 
 
 def BrazierSequence(name: str, points: list[tuple[float, float]]) -> BehaviorTree:
@@ -2585,7 +2550,7 @@ def ensure_botting_tree() -> BottingTree:
             multi_account=True,
             isolation_enabled=False,
             configure_fn=lambda tree: tree.Config.ConfigureUpkeep(
-                looting_enabled=_auto_loot,
+                looting_enabled=True,
                 resurrection_scroll=True,
                 auto_inventory_handler_enabled=True,
                 consumable_upkeeps=_enabled_consumable_upkeeps(),
@@ -2605,7 +2570,7 @@ def InitializeBot() -> BehaviorTree:
             ResetTorchCombatPolicy(),
             bot.Config.Aggressive(
                 multi_account=True,
-                auto_loot=_auto_loot,
+                auto_loot=True,
                 resurrection_scroll=True,
                 account_isolation=False,
             ),
@@ -2661,7 +2626,6 @@ def TravelToShandra() -> BehaviorTree:
     normal_travel = BT.Sequence(
         name="Travel To Shandra From Vlox",
         children=[
-            _runtime_consumable_upkeep_node(False),
             BT.MoveAndExitMap(VLOXS_EXIT, target_map_id=ARBOR_BAY, log=True),
             BT.WaitUntilOnExplorable(timeout_ms=30_000),
             BT.Wait(2_000),
@@ -2737,6 +2701,156 @@ def EnterShardsOfOrr(enable_consumables_on_entry: bool=True) -> BehaviorTree:
 # region Planner point steps
 
 
+class _PauseWhilePartyNotAliveNode(BehaviorTree.Node):
+    """Freeze the current run step while any party member is dead.
+
+    The child is not reset while blocked. HeroAI and BottingTree background
+    services keep running, so resurrection/recovery can happen independently;
+    once every party member is alive, the exact current child resumes.
+    """
+
+    def __init__(self, child: BehaviorTree | BehaviorTree.Node, *, name: str) -> None:
+        super().__init__(name=name, node_type="PartyAliveGate", node_category="decorator")
+        self.child = self._coerce_node(child)
+        self._blocked = False
+        self._last_block_key = ""
+
+    def get_children(self) -> list[BehaviorTree.Node]:
+        return [self.child]
+
+    def reset(self) -> None:
+        super().reset()
+        self.child.reset()
+        self._blocked = False
+        self._last_block_key = ""
+
+    @staticmethod
+    def _party_member_agent_ids() -> tuple[list[int], int]:
+        try:
+            if not Map.IsMapReady() or not Party.IsPartyLoaded():
+                return [], 0
+
+            expected_size = max(0, int(Party.GetPartySize() or 0))
+            agent_ids: list[int] = []
+            seen: set[int] = set()
+
+            for player in Party.GetPlayers() or []:
+                login_number = int(getattr(player, "login_number", 0) or 0)
+                if login_number <= 0:
+                    continue
+                agent_id = int(Party.Players.GetAgentIDByLoginNumber(login_number) or 0)
+                if agent_id > 0 and agent_id not in seen:
+                    seen.add(agent_id)
+                    agent_ids.append(agent_id)
+
+            for member in Party.GetHeroes() or []:
+                agent_id = int(getattr(member, "agent_id", 0) or 0)
+                if agent_id > 0 and agent_id not in seen:
+                    seen.add(agent_id)
+                    agent_ids.append(agent_id)
+
+            for member in Party.GetHenchmen() or []:
+                agent_id = int(getattr(member, "agent_id", 0) or 0)
+                if agent_id > 0 and agent_id not in seen:
+                    seen.add(agent_id)
+                    agent_ids.append(agent_id)
+
+            return agent_ids, expected_size
+        except Exception:
+            return [], 0
+
+    @staticmethod
+    def _member_label(agent_id: int) -> str:
+        try:
+            name = str(Agent.GetNameByID(int(agent_id)) or "").strip()
+            if name:
+                return name
+        except Exception:
+            pass
+        return f"agent {int(agent_id)}"
+
+    def _tick_impl(self) -> BehaviorTree.NodeState:
+        # Let the wrapped transition handle map loading normally.
+        try:
+            map_ready = bool(Map.IsMapReady())
+            party_loaded = bool(Party.IsPartyLoaded()) if map_ready else False
+        except Exception:
+            map_ready = False
+            party_loaded = False
+
+        if not map_ready or not party_loaded:
+            if self.blackboard is not None:
+                self.child.blackboard = self.blackboard
+            return self.child.tick()
+
+        member_ids, expected_size = self._party_member_agent_ids()
+
+        # Do not advance if the party mirror is temporarily incomplete.
+        if expected_size > 0 and len(member_ids) < expected_size:
+            block_key = f"unresolved:{len(member_ids)}/{expected_size}"
+            if self._last_block_key != block_key:
+                PySystem.Console.Log(
+                    MODULE_NAME,
+                    f"[PartyAlive] Pausing run progression: party state incomplete ({len(member_ids)}/{expected_size} members resolved).",
+                    PySystem.Console.MessageType.Warning,
+                )
+                self._last_block_key = block_key
+            self._blocked = True
+            return BehaviorTree.NodeState.RUNNING
+
+        dead_ids: list[int] = []
+        for agent_id in member_ids:
+            try:
+                if Agent.IsDead(int(agent_id)):
+                    dead_ids.append(int(agent_id))
+            except Exception:
+                continue
+
+        if dead_ids:
+            dead_labels = tuple(self._member_label(agent_id) for agent_id in dead_ids)
+            block_key = "dead:" + "|".join(dead_labels)
+            if self._last_block_key != block_key:
+                PySystem.Console.Log(
+                    MODULE_NAME,
+                    f"[PartyAlive] Pausing current run step until every party member is alive. Dead: {', '.join(dead_labels)}.",
+                    PySystem.Console.MessageType.Warning,
+                )
+                self._last_block_key = block_key
+            self._blocked = True
+            return BehaviorTree.NodeState.RUNNING
+
+        if self._blocked:
+            PySystem.Console.Log(
+                MODULE_NAME,
+                "[PartyAlive] Every party member is alive. Resuming current run step.",
+                PySystem.Console.MessageType.Success,
+            )
+            self._blocked = False
+            self._last_block_key = ""
+
+        if self.blackboard is not None:
+            self.child.blackboard = self.blackboard
+        return self.child.tick()
+
+
+def _guard_run_step(
+    step_name: str,
+    factory: Callable[[], BehaviorTree],
+) -> tuple[str, Callable[[], BehaviorTree]]:
+    """Wrap one planner step with the per-tick party-alive gate."""
+
+    def _build() -> BehaviorTree:
+        child = factory()
+        return BehaviorTree(
+            _PauseWhilePartyNotAliveNode(
+                child,
+                name=f"Party Alive Guard - {step_name}",
+            )
+        )
+
+    return step_name, _build
+
+
 def _map_guarded_point(name: str, map_id: int, child: BehaviorTree, skip_if_in_maps: Sequence[int]=()) -> BehaviorTree:
     """Run one point on its map, or accept it when the next level is loaded."""
     branches: list[BehaviorTree] = [BT.Sequence(name=f'{name} - Active Map', children=[BT.IsCurrentMap(map_id=map_id, log=False), child])]
@@ -2810,7 +2924,7 @@ def Level1_Start() -> BehaviorTree:
         children=[
             _mark_run_start_node(),
             _inventory_statistics_node(after_chest=False),
-            UseAvailableSummoningStone("l1"),
+            UseAvailableSummoningStone(),
             BT.AddModelToLootWhitelist(25410),
             BT.MoveAndDialog(Vec2f(-11686.0, 10427.0), dialog_id=DWARVEN_BLESSING_DIALOG, multi_account=True, log=True),
         ],
@@ -2845,7 +2959,7 @@ def Level2_Start() -> BehaviorTree:
         name="Start Shards of Orr Level 2",
         children=[
             ResolveTorchCombatPolicy(),
-            UseAvailableSummoningStone("l2"),
+            UseAvailableSummoningStone(),
             BT.AddModelToLootWhitelist(25410),
             BT.MoveAndDialog(L2_BLESSING_NPC, dialog_id=DWARVEN_BLESSING_DIALOG, multi_account=True, log=True),
             BT.Move(Vec2f(-15243.0, -17230.0)),
@@ -2931,7 +3045,7 @@ def Level2_EnterLevel3() -> BehaviorTree:
 
 
 def Level3_Start() -> BehaviorTree:
-    return BT.Sequence(name='Start Shards of Orr Level 3', children=[UseAvailableSummoningStone("l3"), BT.MoveAndDialog(L3_ENTRY_BLESSING, dialog_id=DWARVEN_BLESSING_DIALOG, multi_account=True, log=True)])
+    return BT.Sequence(name='Start Shards of Orr Level 3', children=[UseAvailableSummoningStone(), BT.MoveAndDialog(L3_ENTRY_BLESSING, dialog_id=DWARVEN_BLESSING_DIALOG, multi_account=True, log=True)])
 
 
 def Level3_TorchAndBraziers() -> BehaviorTree:
@@ -3398,9 +3512,7 @@ def CollectRewardAndReturnToArbor(end_countdown_timeout_ms: int=190000) -> Behav
 # region Execution
 
 def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
-    return [
-        ("Initialize Bot", InitializeBot),
-        ("Prepare Party And Supplies", PreparePartyAndSupplies),
+    guarded_run_steps: list[tuple[str, Callable[[], BehaviorTree]]] = [
         ("Travel To Shandra", TravelToShandra),
         ("Handle Shandra Quest", HandleShandraQuest),
         ("Enter Shards Of Orr", EnterShardsOfOrr),
@@ -3441,6 +3553,14 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
         *_vanquish_point_steps("Level 3 Route To Fendi", SOO_LEVEL_3, L3_FENDI_PATH),
         ("Level 3 Fendi Boss Fight", Level3_FendiFight),
         ("Level 3 Chest", Level3_Chest),
+    ]
+
+    return [
+        ("Initialize Bot", InitializeBot),
+        ("Prepare Party And Supplies", PreparePartyAndSupplies),
+
+        *(_guard_run_step(step_name, factory) for step_name, factory in guarded_run_steps),
+
         ("Collect Reward And Return To Arbor", CollectRewardAndReturnToArbor),
         ("Resolve Shandra Quest", ResolveShandraQuestAfterRun),
         ("Inventory Check And Maintenance", InventoryCheckAndMaintenance),
