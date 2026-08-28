@@ -1,24 +1,11 @@
-from Py4GWCoreLib import Profession, Range, Routines
-from Py4GWCoreLib.Agent import Agent
-from Py4GWCoreLib import Player, GLOBAL_CACHE
+from Py4GWCoreLib import Profession
+from Py4GWCoreLib import Routines
 from Py4GWCoreLib.Builds.Any.HeroAI import HeroAI_Build
-from Py4GWCoreLib.HeroAI.targeting import GetAllAlliesArray
 from Py4GWCoreLib import BuildMgr
 from Py4GWCoreLib.Skill import Skill
 from Py4GWCoreLib.Builds.Skills import SkillsTemplate
-from Py4GWCoreLib.Builds.Skills.DangerInterruptClaim import (
-    get_dangerous_casts_in_range,
-)
-from Py4GWCoreLib.Builds.Skills.TeamCombatFocus import (
-    get_team_cluster_anchor, get_team_cluster_members, pick_unhexed_blood_bond_target,
-)
-from Py4GWCoreLib.Builds.Skills.AoEDangerPrediction import (
-    avoid_active_aoe_if_needed,
-    refresh_aoe_danger_zones,
-)
 
 Blood_is_Power_ID = Skill.GetID("Blood_is_Power")
-Spirit_Siphon_ID = Skill.GetID("Spirit_Siphon")
 Signet_of_Lost_Souls_ID = Skill.GetID("Signet_of_Lost_Souls")
 Mend_Body_and_Soul_ID = Skill.GetID("Mend_Body_and_Soul")
 Spirit_Light_ID = Skill.GetID("Spirit_Light")
@@ -35,8 +22,6 @@ Breath_of_the_Great_Dwarf_ID = Skill.GetID("Breath_of_the_Great_Dwarf")
 Recuperation_ID = Skill.GetID("Recuperation")
 Blood_Bond_ID = Skill.GetID("Blood_Bond")
 Ebon_Vanguard_Assassin_Support_ID = Skill.GetID("Ebon_Vanguard_Assassin_Support")
-Air_of_Superiority_ID = Skill.GetID("Air_of_Superiority")
-Great_Dwarf_Weapon_ID = Skill.GetID("Great_Dwarf_Weapon")
 
 
 class Blood_is_Power_Healer(BuildMgr):
@@ -48,11 +33,10 @@ class Blood_is_Power_Healer(BuildMgr):
             template_code="OAhjQkGZIP3hqq0EAAAAAAAAAA",
             required_skills=[
                 Blood_is_Power_ID,
+                Signet_of_Lost_Souls_ID,
                 Mend_Body_and_Soul_ID,
             ],
             optional_skills=[
-                Spirit_Siphon_ID,
-                Signet_of_Lost_Souls_ID,
                 Spirit_Light_ID,
                 Protective_Was_Kaolai_ID,
                 Vital_Weapon_ID,
@@ -67,25 +51,8 @@ class Blood_is_Power_Healer(BuildMgr):
                 Recuperation_ID,
                 Blood_Bond_ID,
                 Ebon_Vanguard_Assassin_Support_ID,
-                Air_of_Superiority_ID,
-                Great_Dwarf_Weapon_ID,
             ],
         )
-
-
-        # Signet of Lost Souls is optional in this variant.
-        # Some bars replace it with Great Dwarf Weapon; requiring SoLS would
-        # make the BiP build fail to match and fall back to generic HeroAI.
-
-        # Simple-power BiP policy for the Keystone/SoJ team:
-        # keep the original, proven HeroAI target resolver, but make BiP
-        # eligible for allies below 70% energy instead of the stock 40%.
-        # This avoids the over-complicated custom target scan that could fail
-        # to find valid allies, while still giving energy much earlier.
-        blood_is_power = self.GetCustomSkill(Blood_is_Power_ID)
-        if blood_is_power is not None:
-            blood_is_power.Conditions.LessEnergy = 0.70
-
         if match_only:
             return
 
@@ -93,479 +60,135 @@ class Blood_is_Power_Healer(BuildMgr):
         self.SetSkillCastingFn(self._run_local_skill_logic)
         self.skills: SkillsTemplate = SkillsTemplate(self)
 
-        # Energy/BiP telemetry only. These fields never influence targeting,
-        # healing priorities, BiP thresholds, Recuperation or any cast decision.
-        self._energy_telemetry_last_tick: int = 0
-        self._energy_telemetry_low_state: dict[int, int] = {}
-
-    @staticmethod
-    def _blood_bond_martial_profession(agent_id: int) -> bool:
-        try:
-            primary, _secondary = Agent.GetProfessions(int(agent_id))
-            primary_id = int(getattr(primary, "value", primary) or 0)
-            martial = {
-                int(getattr(Profession.Warrior, "value", Profession.Warrior)),
-                int(getattr(Profession.Ranger, "value", Profession.Ranger)),
-                int(getattr(Profession.Assassin, "value", Profession.Assassin)),
-                int(getattr(Profession.Dervish, "value", Profession.Dervish)),
-                int(getattr(Profession.Paragon, "value", Profession.Paragon)),
-            }
-            return primary_id in martial
-        except Exception:
-            return False
-
-    @staticmethod
-    def _skill_is_spell(skill_id: int) -> bool:
-        try:
-            return bool(Skill.Flags.IsSpell(int(skill_id or 0)))
-        except Exception:
-            return False
-
-    def _smart_blood_bond_target(self) -> tuple[int, str]:
-        """Prepare non-spell enemies for Signet of Disruption.
-
-        Spells can already be interrupted without a hex, so Blood Bond is spent
-        first on dangerous non-spell activations. If none is active, it goes to
-        the best unhexed martial packet so one adjacent Blood Bond cast can
-        prepare several likely non-spell users.
-        """
-        if not self.IsSkillEquipped(Blood_Bond_ID):
-            return 0, ""
-        if not self.IsInAggro():
-            return 0, ""
-
-        # First priority: a currently dangerous non-spell skill that the Mesmers
-        # could interrupt immediately once the target is hexed.
-        try:
-            for enemy_id, enemy_skill_id in get_dangerous_casts_in_range(Range.Spellcast.value):
-                enemy_id = int(enemy_id or 0)
-                enemy_skill_id = int(enemy_skill_id or 0)
-                if enemy_id <= 0 or enemy_skill_id <= 0:
-                    continue
-                if self._skill_is_spell(enemy_skill_id):
-                    continue
-                if not Routines.Checks.Agents.IsAlive(enemy_id):
-                    continue
-                try:
-                    if Agent.IsHexed(enemy_id):
-                        continue
-                except Exception:
-                    pass
-                return enemy_id, "dangerous_nonspell_activation"
-        except Exception:
-            pass
-
-        # Predictive fallback: martial cluster, because those bars are most
-        # likely to expose attacks/stances/other non-spell activations.
-        try:
-            target = int(Routines.Targeting.PickClusteredTarget(
-                cluster_radius=Range.Adjacent.value,
-                preferred_condition=lambda agent_id: (
-                    self._blood_bond_martial_profession(int(agent_id))
-                    and not Agent.IsHexed(int(agent_id))
-                ),
-                filter_radius=Range.Spellcast.value,
-            ) or 0)
-            if target > 0:
-                return target, "predictive_martial_cluster"
-        except Exception:
-            pass
-        return 0, ""
-
-    def _try_interrupt_support_blood_bond(self):
-        if not self.IsSkillEquipped(Blood_Bond_ID):
-            return False
-        if not self.CanCastSkillID(Blood_Bond_ID):
-            return False
-        target_id, reason = self._smart_blood_bond_target()
-        target_id = int(target_id or 0)
-        if target_id <= 0:
-            return False
-        try:
-            if Agent.IsHexed(target_id):
-                return False
-        except Exception:
-            pass
-
-        did_cast = yield from self.CastSkillIDAndRestoreTarget(
-            skill_id=Blood_Bond_ID,
-            target_agent_id=target_id,
-            extra_condition=lambda: (
-                Routines.Checks.Agents.IsAlive(target_id)
-                and not Agent.IsHexed(target_id)
-            ),
-            log=False,
-            aftercast_delay=200,
-        )
-        if did_cast:
-            try:
-                from Py4GWCoreLib.Builds.Skills import CombatDebug
-                CombatDebug.log_event(
-                    "BIP_BLOOD_BOND_INTERRUPT_SUPPORT",
-                    target_id=int(target_id),
-                    reason=str(reason),
-                    policy="nonspell_first_then_martial_cluster",
-                )
-            except Exception:
-                pass
-            return True
-        return False
-
-
-    @staticmethod
-    def _telemetry_agent_name(agent_id: int) -> str:
-        try:
-            name = str(Agent.GetName(int(agent_id)) or "")
-            if name:
-                return name
-        except Exception:
-            pass
-        return f"agent_{int(agent_id or 0)}"
-
-    @staticmethod
-    def _telemetry_professions(agent_id: int) -> tuple[int, int]:
-        try:
-            primary, secondary = Agent.GetProfessions(int(agent_id))
-            return (
-                int(getattr(primary, "value", primary) or 0),
-                int(getattr(secondary, "value", secondary) or 0),
-            )
-        except Exception:
-            return (0, 0)
-
-    def _telemetry_combat_state(self) -> tuple[bool, int, int]:
-        """Broad read-only combat state for logging.
-
-        Unlike the combat AI, telemetry deliberately accepts either nearby foes
-        or the shared team focus as evidence that the party is fighting.
-        """
-        enemy_count = int(self._enemy_count_in_combat_range() or 0)
-        try:
-            team_anchor = int(get_team_cluster_anchor() or 0)
-        except Exception:
-            team_anchor = 0
-        return bool(enemy_count > 0 or team_anchor > 0), enemy_count, team_anchor
-
-    def _track_team_energy(self) -> None:
-        """Sample team energy during combat without changing any AI decision.
-
-        Periodic samples are throttled to one pass every 1.5 seconds. Low-energy
-        threshold transitions are logged at 50%, 30% and 20%.
-        """
-        try:
-            from Py4GWCoreLib import get_game_tick
-            now = int(get_game_tick() or 0)
-        except Exception:
-            return
-        if now <= 0:
-            return
-
-        in_combat, enemy_count, team_anchor = self._telemetry_combat_state()
-        if not in_combat:
-            # Reset transition state between fights so a new low-energy episode
-            # in the next fight is visible.
-            self._energy_telemetry_low_state.clear()
-            return
-
-        if (
-            self._energy_telemetry_last_tick > 0
-            and now - int(self._energy_telemetry_last_tick) < 1500
-        ):
-            return
-        self._energy_telemetry_last_tick = now
-
-        try:
-            from Py4GWCoreLib.Builds.Skills import CombatDebug
-        except Exception:
-            return
-
-        try:
-            ally_ids = list(GetAllAlliesArray(Range.Spellcast.value) or [])
-        except Exception:
-            ally_ids = []
-
-        self_id = int(Player.GetAgentID() or 0)
-        if self_id > 0 and self_id not in ally_ids:
-            ally_ids.append(self_id)
-
-        seen: set[int] = set()
-        for ally_id in ally_ids:
-            ally_id = int(ally_id or 0)
-            if ally_id <= 0 or ally_id in seen:
-                continue
-            seen.add(ally_id)
-            try:
-                if not Agent.IsValid(ally_id) or not Agent.IsAlive(ally_id):
-                    continue
-                energy_pct = float(Agent.GetEnergy(ally_id))
-            except Exception:
-                continue
-
-            primary_id, secondary_id = self._telemetry_professions(ally_id)
-            name = self._telemetry_agent_name(ally_id)
-
-            CombatDebug.log_event(
-                "TEAM_ENERGY_SAMPLE",
-                agent_id=int(ally_id),
-                name=str(name),
-                primary_profession=int(primary_id),
-                secondary_profession=int(secondary_id),
-                energy_pct=f"{float(energy_pct):.4f}",
-                enemy_count=int(enemy_count),
-                team_anchor=int(team_anchor),
-            )
-
-            # Encode the deepest active threshold as 0/50/30/20.
-            current_state = 0
-            if energy_pct < 0.20:
-                current_state = 20
-            elif energy_pct < 0.30:
-                current_state = 30
-            elif energy_pct < 0.50:
-                current_state = 50
-
-            previous_state = int(self._energy_telemetry_low_state.get(ally_id, 0) or 0)
-            if current_state != previous_state:
-                if current_state > 0:
-                    CombatDebug.log_event(
-                        "TEAM_ENERGY_LOW_ENTER",
-                        agent_id=int(ally_id),
-                        name=str(name),
-                        threshold_pct=int(current_state),
-                        energy_pct=f"{float(energy_pct):.4f}",
-                    )
-                elif previous_state > 0:
-                    CombatDebug.log_event(
-                        "TEAM_ENERGY_LOW_EXIT",
-                        agent_id=int(ally_id),
-                        name=str(name),
-                        previous_threshold_pct=int(previous_state),
-                        energy_pct=f"{float(energy_pct):.4f}",
-                    )
-                self._energy_telemetry_low_state[ally_id] = int(current_state)
-
-    def _resolve_bip_target_for_telemetry(self) -> tuple[int, float]:
-        """Mirror the existing BiP resolver for logging only."""
-        try:
-            custom = self.GetCustomSkill(Blood_is_Power_ID)
-            target_id = int(self.ResolveAllyTarget(Blood_is_Power_ID, custom) or 0)
-        except Exception:
-            target_id = 0
-
-        energy_pct = -1.0
-        if target_id > 0:
-            try:
-                energy_pct = float(Agent.GetEnergy(target_id))
-            except Exception:
-                pass
-        return int(target_id), float(energy_pct)
-
-    def _log_successful_bip_cast(
-        self,
-        target_id: int,
-        target_energy_before: float,
-    ) -> None:
-        """Record exactly where a successful BiP cast was aimed."""
-        try:
-            from Py4GWCoreLib.Builds.Skills import CombatDebug
-            in_combat, enemy_count, team_anchor = self._telemetry_combat_state()
-            self_energy = float(Agent.GetEnergy(Player.GetAgentID()))
-            primary_id, secondary_id = self._telemetry_professions(target_id)
-            CombatDebug.log_event(
-                "BIP_CAST_PROFILE",
-                target_id=int(target_id or 0),
-                target_name=str(self._telemetry_agent_name(target_id)),
-                target_primary_profession=int(primary_id),
-                target_secondary_profession=int(secondary_id),
-                target_energy_before=f"{float(target_energy_before):.4f}",
-                bip_self_energy=f"{float(self_energy):.4f}",
-                in_combat=bool(in_combat),
-                enemy_count=int(enemy_count),
-                team_anchor=int(team_anchor),
-            )
-        except Exception:
-            pass
-
-    def _bip_target_waiting(self) -> bool:
-        try:
-            custom = self.GetCustomSkill(Blood_is_Power_ID)
-            return int(self.ResolveAllyTarget(Blood_is_Power_ID, custom) or 0) > 0
-        except Exception:
-            return False
-
-    def _enemy_count_in_combat_range(self) -> int:
-        """Count live foes around the BiP, independent of packet adjacency.
-
-        Recuperation is party sustain, so gating it on one Adjacent-size packet
-        was too strict in spread-out fights such as Urgoz.
-        """
-        try:
-            enemies = Routines.Agents.GetFoesInRange(Range.Spellcast.value) or []
-            return sum(
-                1
-                for enemy_id in enemies
-                if int(enemy_id or 0) > 0
-                and Agent.IsValid(int(enemy_id))
-                and Agent.IsAlive(int(enemy_id))
-            )
-        except Exception:
-            try:
-                from Py4GWCoreLib import AgentArray
-                enemies = AgentArray.GetEnemyArray()
-                enemies = AgentArray.Filter.ByDistance(
-                    enemies, Player.GetXY(), Range.Spellcast.value
-                )
-                return sum(
-                    1
-                    for enemy_id in enemies or []
-                    if Agent.IsValid(int(enemy_id)) and Agent.IsAlive(int(enemy_id))
-                )
-            except Exception:
-                return 0
-
-    def _urgent_bip_energy_need(self, threshold: float = 0.45) -> bool:
-        """Do not spend the cast window on Recuperation if someone is critically low.
-
-        Normal BiP duty (70% threshold) is attempted immediately before this
-        check.  This guard is only for cases where BiP could not fire yet but an
-        ally is genuinely energy-starved.
-        """
-        try:
-            for ally_id in GetAllAlliesArray(Range.Spellcast.value) or []:
-                ally_id = int(ally_id or 0)
-                if ally_id <= 0 or not Agent.IsValid(ally_id) or not Agent.IsAlive(ally_id):
-                    continue
-                if float(Agent.GetEnergy(ally_id)) < float(threshold):
-                    return True
-        except Exception:
-            pass
-        return False
-
-    def _try_recuperation_teamfight(self):
-        """Keep Recuperation up for the whole duration of every real fight.
-
-        BiP itself is still attempted immediately before this function in the
-        priority chain.  Once combat exists, Recuperation is treated as a
-        persistent team buff: if our Recuperation spirit is missing/dead and
-        the skill is ready with enough energy, cast it.  BuildMgr's normal
-        CanCastSkillID/SpiritBuffExists checks prevent duplicate recasts.
-        """
-        if not self.IsSkillEquipped(Recuperation_ID):
-            return False
-
-        # Do not rely on IsInAggro/IsCloseToAggro here. Support characters can
-        # stand far enough behind the frontline that those flags stay false
-        # even though the party is already fighting.
-        enemy_count = self._enemy_count_in_combat_range()
-        try:
-            team_anchor = int(get_team_cluster_anchor() or 0)
-        except Exception:
-            team_anchor = 0
-
-        combat_active = bool(enemy_count > 0 or team_anchor > 0)
-        if not combat_active:
-            return False
-
-        # BiP priority is preserved because Blood is Power is evaluated before
-        # this function.  If Recuperation cannot be paid for, CanCastSkillID
-        # fails cleanly and the rest of the BiP rotation continues.
-        if not self.CanCastSkillID(Recuperation_ID):
-            return False
-
-        did_cast = yield from self.CastSpiritSkillID(
-            skill_id=Recuperation_ID,
-            log=False,
-            aftercast_delay=250,
-        )
-        if did_cast:
-            try:
-                from Py4GWCoreLib.Builds.Skills import CombatDebug
-                CombatDebug.log_event(
-                    "BIP_RECUPERATION_FORCED_UP",
-                    enemy_count=int(enemy_count),
-                    team_anchor=int(team_anchor),
-                    policy="keep_up_whenever_combat_active_after_bip",
-                )
-            except Exception:
-                pass
-            return True
-        return False
-
-    def _try_spirit_siphon_teamfight(self):
-        if not self.IsSkillEquipped(Spirit_Siphon_ID):
-            return False
-        try:
-            if Agent.GetEnergy(Player.GetAgentID()) >= 0.82:
-                return False
-        except Exception:
-            pass
-        return (yield from self.skills.Ritualist.ChannelingMagic.Spirit_Siphon(
-            max_self_energy_pct=0.82, drain_cooldown_s=12.0
-        ))
-
-    def _try_team_packet_blood_bond(self):
-        if not self.IsSkillEquipped(Blood_Bond_ID) or not self.CanCastSkillID(Blood_Bond_ID):
-            return False
-        target_id = int(pick_unhexed_blood_bond_target() or 0)
-        if target_id <= 0:
-            return False
-        return (yield from self.CastSkillIDAndRestoreTarget(
-            skill_id=Blood_Bond_ID,
-            target_agent_id=target_id,
-            extra_condition=lambda: Routines.Checks.Agents.IsAlive(target_id) and not Agent.IsHexed(target_id),
-            log=False,
-            aftercast_delay=200,
-        ))
-
     def _run_local_skill_logic(self):
-        refresh_aoe_danger_zones()
-
-        # Read-only telemetry. This does not influence the combat controller.
-        self._track_team_energy()
-
         if not Routines.Checks.Skills.CanCast():
             return False
 
-        pressure = self.IsInAggro()
-        close_pressure = self.IsInAggro() or self.IsCloseToAggro()
-
-        if self.IsSkillEquipped(Spirit_Light_ID) and (yield from self.skills.Ritualist.RestorationMagic.Spirit_Light(health_threshold=0.30)):
+        # emergency: Spirit Transfer when a spirit is in range and any ally is at or below 30% HP.
+        if (yield from self.skills.Ritualist.RestorationMagic.Spirit_Transfer(health_threshold=0.30)):
             return True
+
+        # emergency: spirit-gated burst heal when any ally is at or below 30% HP.
+        if (yield from self.skills.Ritualist.RestorationMagic.Spirit_Light(health_threshold=0.30)):
+            return True
+
+        # emergency: any ally at or below 40% HP preempts everything.
         if (yield from self.skills.Ritualist.RestorationMagic.Mend_Body_and_Soul(health_threshold=0.40)):
             return True
 
-        if close_pressure and self.IsSkillEquipped(Air_of_Superiority_ID) and (yield from self.skills.Any.PvE.Air_of_Superiority()):
+        # Protective Was Kaolai: drop the ashes to release the 85 HP party heal
+        # when 4+ allies are damaged. Gated on equipped so we don't drop quest
+        # items or other bundles the bot didn't put in our hand.
+        if self.IsSkillEquipped(Protective_Was_Kaolai_ID) and (yield from self.skills.Ritualist.NoAttribute.Drop_Held_Bundle(health_threshold=0.75)):
             return True
 
-        bip_target_id, bip_target_energy_before = self._resolve_bip_target_for_telemetry()
+        # Signet of Lost Souls: emergency energy refill when caster < 30%.
+        if (yield from self.skills.Necromancer.SoulReaping.Signet_of_Lost_Souls(max_self_energy_pct=0.30)):
+            return True
+
+        # Recuperation 6+ allies below 75% HP OR 6+ allies degenning.
+        if self.IsSkillEquipped(Recuperation_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recuperation(
+            min_party_damaged_count=6,
+        )):
+            return True
+        if self.IsSkillEquipped(Recuperation_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recuperation(
+            min_degen_count=6,
+        )):
+            return True
+
         if (yield from self.skills.Necromancer.BloodMagic.Blood_is_Power()):
-            self._log_successful_bip_cast(
-                bip_target_id,
-                bip_target_energy_before,
-            )
             return True
 
-        if pressure and (yield from self._try_recuperation_teamfight()):
+        if self.IsSkillEquipped(Wielders_Boon_ID) and (yield from self.skills.Ritualist.RestorationMagic.Wielders_Boon()):
             return True
 
-        if pressure and (yield from self._try_spirit_siphon_teamfight()):
+        if self.IsSkillEquipped(Mending_Grip_ID) and (yield from self.skills.Ritualist.RestorationMagic.Mending_Grip()):
             return True
 
-        if pressure and (yield from self._try_team_packet_blood_bond()):
+        if self.IsSkillEquipped(Spirit_Transfer_ID) and (yield from self.skills.Ritualist.RestorationMagic.Spirit_Transfer()):
             return True
 
-        if self.IsSkillEquipped(Life_ID) and (yield from self.skills.Ritualist.RestorationMagic.Life()):
-            return True
-
+        # spirit-gated cleanse: blind on a martial (melee/ranger/paragon).
         if (yield from self.skills.Ritualist.RestorationMagic.Mend_Body_and_Soul(cleanse_blind_martial=True)):
             return True
+
+        # spirit-gated cleanse: cripple on a melee ally.
         if (yield from self.skills.Ritualist.RestorationMagic.Mend_Body_and_Soul(cleanse_cripple_melee=True)):
             return True
 
-        if self.IsSkillEquipped(Spirit_Light_ID) and (yield from self.skills.Ritualist.RestorationMagic.Spirit_Light(health_threshold=0.68)):
+        # Recuperation: 6+ allies below 75% HP OR 4+ allies degenning.
+        if self.IsSkillEquipped(Recuperation_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recuperation(
+            min_party_damaged_count=6,
+        )):
             return True
+        if self.IsSkillEquipped(Recuperation_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recuperation(
+            min_degen_count=4,
+        )):
+            return True
+
+        if self.IsSkillEquipped(Ebon_Vanguard_Assassin_Support_ID) and (yield from self.skills.Any.PvE.Ebon_Vanguard_Assassin_Support(min_self_energy_pct=0.40)):
+            return True
+
+        # Signet of Lost Souls : energy refill when caster < 60%.
+        if (yield from self.skills.Necromancer.SoulReaping.Signet_of_Lost_Souls(max_self_energy_pct=0.60)):
+            return True
+
+        if self.IsSkillEquipped(Blood_Bond_ID) and (yield from self.skills.Necromancer.BloodMagic.Blood_Bond()):
+            return True
+
+        # Life: spirit prep. Self-gated on aggro/close-to-aggro and on
+        # SpiritBuffExists, so safe to fire before the MBaS @75% tier and
+        # before the IsInAggro build gate.
+        if self.IsSkillEquipped(Life_ID) and (yield from self.skills.Ritualist.RestorationMagic.Life()):
+            return True
+
+        # damaged: any ally at or below 75% HP, before combat skills.
         if (yield from self.skills.Ritualist.RestorationMagic.Mend_Body_and_Soul(health_threshold=0.75)):
             return True
 
-        return False
+        # Protective Was Kaolai: arm the next party-heal-on-drop. Cast on
+        # cooldown when not already holding a bundle - keeps ashes ready so
+        # Drop_Held_Bundle has something to release on the next damage spike.
+        if self.IsSkillEquipped(Protective_Was_Kaolai_ID) and (yield from self.skills.Ritualist.RestorationMagic.Protective_Was_Kaolai()):
+            return True
 
+        if not self.IsInAggro():
+            return False
+
+        if self.IsSkillEquipped(Vital_Weapon_ID) and (yield from self.skills.Ritualist.Communing.Vital_Weapon()):
+            return True
+
+        if self.IsSkillEquipped(Recovery_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recovery()):
+            return True
+
+        # Signet of Lost Souls: opportunistic refill, no caster energy gate.
+        if (yield from self.skills.Necromancer.SoulReaping.Signet_of_Lost_Souls()):
+            return True
+
+        # Recuperation: 6+ allies below 75% HP OR 2+ allies degenning.
+        if self.IsSkillEquipped(Recuperation_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recuperation(
+            min_party_damaged_count=6,
+        )):
+            return True
+        if self.IsSkillEquipped(Recuperation_ID) and (yield from self.skills.Ritualist.RestorationMagic.Recuperation(
+            min_degen_count=2,
+        )):
+            return True
+
+        # preventive: any ally at or below 85% HP, after Recuperation.
+        if (yield from self.skills.Ritualist.RestorationMagic.Mend_Body_and_Soul(health_threshold=0.85)):
+            return True
+
+        if self.IsSkillEquipped(Breath_of_the_Great_Dwarf_ID) and (yield from self.skills.Any.NoAttribute.Breath_of_the_Great_Dwarf()):
+            return True
+
+        if self.IsSkillEquipped(You_Are_All_Weaklings_ID) and (yield from self.skills.Any.NoAttribute.You_Are_All_Weaklings()):
+            return True
+
+        if self.IsSkillEquipped(Enfeebling_Blood_ID) and (yield from self.skills.Necromancer.Curses.Enfeebling_Blood()):
+            return True
+
+        if (yield from self.skills.Ritualist.RestorationMagic.Spirit_Light()):
+            return True
+
+        return False
