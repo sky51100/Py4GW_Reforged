@@ -110,8 +110,6 @@ INVENTORY_TRAVEL_TIMEOUT_MS = 60_000
 INVENTORY_MERCHANT_TIMEOUT_MS = 240_000
 
 TEXTURE = os.path.join(PySystem.Console.get_projects_path(), 'Assets', 'Textures', 'Module_Icons', 'BDS.png')
-
-
 MODULE_ICON = "Assets\\Textures\\Module_Icons\\BDS.png"
 
 # endregion
