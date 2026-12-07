@@ -71,6 +71,8 @@ _use_hard_mode = True
 _restock_conset = True
 _restock_uw_scrolls = True
 _activate_conset = True
+_limit_conset_2h = False
+_CONSET_LIMIT_MS = 2 * 60 * 60 * 1000
 _restock_pcons = True
 _activate_pcons = True
 _restock_morale = True
@@ -162,6 +164,7 @@ def _load_settings() -> None:
         ("HardMode", "_use_hard_mode"),
         ("RestockUWScrolls", "_restock_uw_scrolls"),
         ("RestockConset", "_restock_conset"), ("ActivateConset", "_activate_conset"),
+        ("LimitConset2h", "_limit_conset_2h"),
         ("RestockPcons", "_restock_pcons"), ("ActivatePcons", "_activate_pcons"),
         ("RestockMorale", "_restock_morale"), ("ActivateMorale", "_activate_morale"),
         ("UseSummoningStone", "_use_summoning_stone"),
@@ -186,6 +189,7 @@ def _save_settings() -> None:
         "HardMode": _use_hard_mode,
         "RestockUWScrolls": _restock_uw_scrolls,
         "RestockConset": _restock_conset, "ActivateConset": _activate_conset,
+        "LimitConset2h": _limit_conset_2h,
         "RestockPcons": _restock_pcons, "ActivatePcons": _activate_pcons,
         "RestockMorale": _restock_morale, "ActivateMorale": _activate_morale,
         "UseSummoningStone": _use_summoning_stone,
@@ -221,6 +225,7 @@ def _draw_run_config() -> None:
         ("UW Entry", "Restock UW passage scrolls (leader only)", "_restock_uw_scrolls"),
         ("Conset", "Restock conset from storage", "_restock_conset"),
         ("Conset", "Activate / maintain conset", "_activate_conset"),
+        ("Conset", "Stop conset upkeep after 2h in UW", "_limit_conset_2h"),
         ("Personal PCons", "Restock pcons from storage", "_restock_pcons"),
         ("Personal PCons", "Activate / maintain pcons", "_activate_pcons"),
         ("Morale", "Restock morale cons from storage", "_restock_morale"),
@@ -235,7 +240,7 @@ def _draw_run_config() -> None:
         if new != old:
             globals()[name]=new
             _save_settings()
-            if name == "_activate_conset":
+            if name in ("_activate_conset", "_limit_conset_2h"):
                 _sync_upkeeps(force=True)
     PyImGui.text_wrapped("Party heroes are configured in Party. UW passage scroll stock is configured in Restock and withdrawn only by the leader before entry.")
     global _inventory_maintenance_enabled, _inventory_min_free_slots
@@ -1352,7 +1357,19 @@ def _tick_direct_pcon_upkeep() -> None:
             continue
 
 
+def _conset_time_limit_reached() -> bool:
+    if not _limit_conset_2h:
+        return False
+    try:
+        return (Map.IsMapReady() and Map.GetMapID() == UW_MAP_ID
+                and int(Map.GetInstanceUptime()) >= _CONSET_LIMIT_MS)
+    except Exception:
+        return False
+
+
 def _enabled_upkeeps() -> tuple[int,...]:
+    if _conset_time_limit_reached():
+        return ()
     return tuple(int(mid) for mid in CONSET_UPKEEPS) if (_activate_conset and not _dhuum_chest_detected) else ()
 
 
@@ -1365,6 +1382,8 @@ def _sync_upkeeps(*, force: bool=False) -> None:
         return
     _configure(botting_tree)
     _configured_upkeeps=target
+    if not target and _activate_conset and _conset_time_limit_reached():
+        _uw_log("[Conset] Two-hour instance limit reached; conset upkeep disabled.")
 
 
 # Pre-entry equipment window. The Planner holds on this node for 60 seconds.
@@ -2871,7 +2890,7 @@ def _planner_vanquish_steps(section: str, label: str,
         name = f"{section} - {label} Point {index:02d} ({x}, {y})"
         result.append(_planner_step(
             name,
-            (lambda x=x, y=y, name=name: BT.VanquishNode(steps=[Vec2f(x, y)], clear_area_radius=Range.Longbow.value, name=name, pause_on_combat=True, log=False))
+            (lambda x=x, y=y, name=name: BT.VanquishNode(steps=[Vec2f(x, y)], name=name, pause_on_combat=True, log=False))
             if combat else
             (lambda x=x, y=y: BT.Move(Vec2f(x, y), pause_on_combat=False, log=False)),
         ))
