@@ -1381,6 +1381,14 @@ def _uw_armor_prep_node() -> BehaviorTree:
             _uw_armor_prep_started_at = None
             _uw_armor_prep_skip_requested = False
             return BehaviorTree.NodeState.SUCCESS
+        if _dhuum_sacrifice_emails and _uw_armor_prep_started_at is None:
+            entries = [_dhuum_armor_entry(email) for email in _dhuum_sacrifice_emails]
+            if all(not entry.get('capture_request') and
+                   all(_dhuum_armor_profile_summary(entry, profile) == '5/5'
+                       for profile in ('normal', 'sacrifice')) for entry in entries):
+                _uw_armor_prep_skip_requested = False
+                _uw_log('[UW] All selected sacrifice armor profiles already saved; skipping 60s preparation.')
+                return BehaviorTree.NodeState.SUCCESS
         now = time.monotonic()
         if _uw_armor_prep_started_at is None:
             _uw_armor_prep_started_at = now
@@ -1484,6 +1492,8 @@ def _entry_steps() -> list[tuple[str,Callable[[],BehaviorTree]]]:
         ("Prepare UW - 03 - Create Party", lambda: _when_not_inside(
             lambda: _party_config.create_party_node(multibox_invite=True, timeout_ms=30_000, log=True),
             "UW Party / already inside")),
+        ("Prepare UW - 03A - Enable Dhuum Helper on all party accounts", lambda: _when_not_inside(
+            _dhuum_enable_helper, "UW Dhuum Helper / already inside")),
         ("Prepare UW - 04 - Apply difficulty", lambda: _when_not_inside(
             lambda: BT.SetHardMode(hard_mode=_use_hard_mode, log=True),
             "UW Difficulty / already inside")),
@@ -2226,147 +2236,6 @@ def _uw_scan_blacklists(force: bool = False) -> None:
                         f"name={name!r}, active=True, blacklisted={blacklist.is_blacklisted(agent_id)}")
 
 
-# Keeper 2: Vengeful Aatxes cannot be killed until their Keeper dies.
-# Keep leader combat OFF until confirmed Keeper 2 defeat; followers fight on.
-# Persistent focus calls only the Keeper, with no nearest-enemy fallback.
-# Name-only blacklist is language-sensitive. Resolve a live model ID whenever
-# a Vengeful/Revengeful Aatxe becomes visible; do not guess a numeric ID.
-_uw_keeper2_passage_active = False
-_uw_keeper2_local_combat_before: bool | None = None
-_uw_keeper2_last_clear_at = 0.0
-
-
-def _keeper2_set_leader_combat(enabled: bool) -> None:
-    """Only the leader's HeroAI combat toggle; never disable follower combat."""
-    global _uw_keeper2_passage_active, _uw_keeper2_local_combat_before
-    local_email = str(Player.GetAccountEmail() or '').strip().casefold()
-    local_options = None
-    for account, options in _horsemen_accounts():
-        if str(account.AccountEmail or '').strip().casefold() == local_email:
-            local_options = options
-            break
-    if not enabled:
-        _uw_scan_blacklists(force=True)
-        if local_options is None:
-            raise RuntimeError('Keeper 2: local leader HeroAI options unavailable; refusing unsafe passage.')
-        if not _uw_keeper2_passage_active:
-            _uw_keeper2_local_combat_before = bool(local_options.Combat)
-        _uw_keeper2_passage_active = True
-        local_options.Combat = False
-        _uw_log('[Keeper 2] Leader combat paused for passage, followers unaffected.')
-    else:
-        _uw_keeper2_passage_active = False
-        if local_options is not None:
-            local_options.Combat = (True if _uw_keeper2_local_combat_before is None
-                                    else _uw_keeper2_local_combat_before)
-        _uw_keeper2_local_combat_before = None
-        _uw_log('[Keeper 2] Leader combat restored after passage.')
-
-
-def _keeper2_tick_passage() -> None:
-    """Leader never attacks an invulnerable Aatxe during Keeper 2 approach/fight.
-
-    The shared blacklist alone does not suppress every local combat routine.
-    Keep the leader's HeroAI Combat disabled until Keeper 2 is confirmed dead,
-    and clear any previously selected blacklisted Aatxe target.
-    """
-    global _uw_keeper2_last_clear_at
-    if not _uw_keeper2_passage_active:
-        return
-    if not Map.IsMapReady() or Map.GetMapID() != UW_MAP_ID or Map.IsOutpost():
-        _keeper2_set_leader_combat(True)
-        return
-    _uw_scan_blacklists()
-    local_email = str(Player.GetAccountEmail() or '').strip().casefold()
-    for account, options in _horsemen_accounts():
-        if str(account.AccountEmail or '').strip().casefold() == local_email:
-            options.Combat = False
-            break
-
-    now = time.monotonic()
-    if now - _uw_keeper2_last_clear_at < 0.8:
-        return
-    target = int(Player.GetTargetID() or 0)
-    if target > 0 and Agent.IsValid(target):
-        name = str(Agent.GetNameByID(target) or '').casefold()
-        # Do not clear a legitimate Keeper target or unrelated NPC target.
-        if _uw_enemy_is_category(_uw_normalized_name(name), 'vengeful aatxe'):
-            Player.ChangeTarget(0)
-            _uw_keeper2_last_clear_at = now
-            _uw_log(f'[Keeper 2] Cleared invulnerable Aatxe target {target}; leader Combat stays OFF.')
-
-
-def _keeper2_focus_fendi_style() -> BehaviorTree:
-    """Persistent, boss-only call-target inspired by Shards' Fendi focus.
-
-    Never selects a nearby fallback enemy. The leader remains in a passive
-    stance so the invulnerable Aatxes cannot steal its auto-attacks. Party
-    members still have HeroAI combat enabled and can engage the called Keeper.
-    """
-    state = {'started': None, 'seen': False, 'missing_since': None,
-             'last_call_at': 0.0, 'last_target': 0}
-    center_x, center_y = -8371.0, 4865.0
-    radius_sq = 3200.0 ** 2
-
-    def _tick(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
-        now = time.monotonic()
-        if state['started'] is None:
-            state['started'] = now
-        # Keep the original safety policy on until the Keeper is defeated.
-        if not _uw_keeper2_passage_active:
-            _keeper2_set_leader_combat(False)
-        _uw_scan_blacklists()
-        # The previous target may leave the enemy array as soon as it dies.
-        # A disappearance alone is NOT a confirmed kill.
-        previous_target = int(state['last_target'] or 0)
-        if previous_target > 0 and Agent.IsValid(previous_target) and Agent.IsDead(previous_target):
-            _uw_log(f'[Keeper 2] Confirmed dead Keeper agent={previous_target}.')
-            return BehaviorTree.NodeState.SUCCESS
-        living = []
-        for agent_id in AgentArray.GetEnemyArray() or []:
-            if not Agent.IsValid(agent_id) or not Agent.IsAlive(agent_id):
-                continue
-            if int(Agent.GetModelID(agent_id) or 0) != UW_KEEPER_ID:
-                continue
-            x, y = Agent.GetXY(agent_id)
-            if (x-center_x)**2 + (y-center_y)**2 <= radius_sq:
-                living.append(int(agent_id))
-        if living:
-            state['seen'] = True
-            state['missing_since'] = None
-            target = min(living, key=lambda a: (Agent.GetXY(a)[0]-center_x)**2 +
-                          (Agent.GetXY(a)[1]-center_y)**2)
-            changed = target != state['last_target']
-            # Re-select if another routine steals the local target; avoid
-            # repeated CallTarget chat spam (same improvement as Shards).
-            if changed or (int(Player.GetTargetID() or 0) != target
-                           and now - state['last_call_at'] >= 0.8):
-                Player.ChangeTarget(target)
-                state['last_call_at'] = now
-            if changed:
-                # Broadcast exactly once per different Keeper target.
-                Player.CallTarget(target)
-                state['last_target'] = target
-                _uw_log(f'[Keeper 2] Fendi-style focus: Keeper agent={target}, '
-                        'leader passive, party combat active.')
-        elif state['seen']:
-            if state['missing_since'] is None:
-                state['missing_since'] = now
-            if now - state['missing_since'] >= 8.0:
-                _uw_log('[Keeper 2] Keeper disappeared for 8s without an observed death; '
-                        'refusing to advance. Inspect the boss position / target.', True)
-                return BehaviorTree.NodeState.FAILURE
-        if now - state['started'] >= 150.0:
-            _uw_log('[Keeper 2] Focus timeout: no confirmed Keeper kill. Check path/aggro.', True)
-            return BehaviorTree.NodeState.FAILURE
-        return BehaviorTree.NodeState.RUNNING
-
-    return BehaviorTree(BehaviorTree.ActionNode(
-        name='Keeper 2 boss-only focus (Fendi style)', action_fn=_tick, aftercast_ms=0))
-
-
-
-
 def _record(label: str) -> BehaviorTree:
     def _do() -> None:
         section_times[label] = Map.GetInstanceUptime()
@@ -2430,46 +2299,141 @@ def InitializeBot() -> BehaviorTree:
     ])
 
 
-def _wait_for_mindblades(name: str, timeout_s: float = 20.0) -> BehaviorTree:
-    """UW-specific ModelID 2380 check with legacy 20-second fallback.
-
-    Unlike a map-wide clear, this waits only for the relevant Mindblades.
-    The BT node keeps its own deadline between ticks.
-    """
-    def _check(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
-        if Map.GetMapID() != UW_MAP_ID:
-            return BehaviorTree.NodeState.FAILURE
-        alive = any(
-            Agent.IsAlive(e) and Agent.GetModelID(e) == 2380
-            for e in AgentArray.GetEnemyArray()
-        )
-        if not alive:
-            node.blackboard.pop("uw_mindblade_started", None)
-            return BehaviorTree.NodeState.SUCCESS
-        start = node.blackboard.setdefault("uw_mindblade_started", time.monotonic())
-        if time.monotonic() - start >= timeout_s:
-            PySystem.Console.Log(
-                MODULE_NAME,
-                f"Mindblade wait timed out ({name}); continuing as in legacy UW",
-                PySystem.Console.MessageType.Warning,
-            )
-            node.blackboard.pop("uw_mindblade_started", None)
-            return BehaviorTree.NodeState.SUCCESS
-        return BehaviorTree.NodeState.RUNNING
-    return BehaviorTree(BehaviorTree.ActionNode(
-        name=f"Wait for Mindblades: {name}", action_fn=_check, aftercast_ms=0,
-    ))
-
-
-# Dedicated Four Horsemen mechanics. The BT's other sections and travel remain
-# unchanged from the version already tested through Restore Planes.
 HORSEMEN_HOLD_X = 11510.0
 HORSEMEN_HOLD_Y = -18234.0
-
-# The original HeroAI adapter continually re-enforced Following/Looting every
-# frame. Replicate this here, rather than issuing an unreliable one-shot toggle.
-_horsemen_policy: str | None = None  # None / 'staging' / 'defense'
+# C1..C7, assigned to visible party slots 2..8.
+HORSEMEN_SPREAD = (
+    (11660.0, -18069.0), (11632.0, -17842.0),
+    (11450.0, -17701.0), (11223.0, -17729.0),
+    (11082.0, -17911.0), (11110.0, -18138.0),
+    (11292.0, -18279.0),
+)
+_horsemen_follower_flags: dict[str, tuple[float, float]] = {}
+_horsemen_policy: str | None = None
 _horsemen_options_snapshot: dict[str, tuple[bool, bool]] = {}
+
+# Four Horsemen: supplemental direct healing, never a global HeroAI override.
+_HORSEMEN_REAPER_XY = (11371.0, -17990.0)
+_HORSEMEN_HEAL_THRESHOLD = 0.75
+_HORSEMEN_EMERGENCY_THRESHOLD = 0.40
+_HORSEMEN_PARTY_CRITICAL_HP = 0.35
+_HORSEMEN_HEAL_POLL_S = 0.25
+_HORSEMEN_HEAL_INTERVAL_S = 1.0
+# Only direct, non-self, non-party-only heals. Resolve IDs from the actual bar.
+_HORSEMEN_HEAL_NAMES = (
+    "Word_of_Healing", "Patient_Spirit", "Spirit_Light", "Mend_Body_and_Soul",
+    "Healing_Burst", "Orison_of_Healing", "Dwaynas_Kiss", "Heal_Other",
+    "Jameis_Gaze", "Signet_of_Rejuvenation",
+)
+_horsemen_heal_ids: dict[int, str] = {}
+_horsemen_heal_active = False
+_horsemen_heal_last_poll = 0.0
+_horsemen_heal_next_cast = 0.0
+_horsemen_heal_last_caster = 0
+_horsemen_heal_error_logged = False
+
+
+def _horsemen_reaper_heal_tick(tree) -> None:
+    from Py4GWCoreLib import Party, Skill, SkillBar
+    global _horsemen_heal_active, _horsemen_heal_last_poll, _horsemen_heal_next_cast
+    global _horsemen_heal_last_caster, _horsemen_heal_error_logged
+    try:
+        if not (_bot_is_started() and Map.IsMapReady() and Map.GetMapID() == UW_MAP_ID
+                and _horsemen_policy == "defense" and not Quest.IsQuestCompleted(QUEST_FOUR_HORSEMEN)):
+            _horsemen_heal_active = False
+            _horsemen_heal_last_poll = 0.0
+            _horsemen_heal_next_cast = 0.0
+            _horsemen_heal_last_caster = 0
+            _horsemen_heal_error_logged = False
+            return
+        if not _horsemen_heal_active:
+            _horsemen_heal_active = True
+            PySystem.Console.Log(MODULE_NAME, "[4H Heal] Reaper protection enabled.", PySystem.Console.MessageType.Info)
+        now = time.monotonic()
+        if now - _horsemen_heal_last_poll < _HORSEMEN_HEAL_POLL_S:
+            return
+        _horsemen_heal_last_poll = now
+        if now < _horsemen_heal_next_cast:
+            return
+        # All Reapers share a model ID; restrict to the Chaos Plains position.
+        allies = set(AgentArray.GetAllyArray() or [])
+        allies.update(AgentArray.GetNPCMinipetArray() or [])
+        reapers = []
+        for aid in allies:
+            if Agent.IsValid(aid) and Agent.IsAlive(aid) and Agent.GetModelID(aid) == NPC_REAPER:
+                x, y = Agent.GetXY(aid)
+                d2 = (x - _HORSEMEN_REAPER_XY[0])**2 + (y - _HORSEMEN_REAPER_XY[1])**2
+                if d2 <= 600.0**2:
+                    reapers.append((d2, aid))
+        if not reapers:
+            return
+        target = min(reapers)[1]
+        hp = float(Agent.GetHealth(target))
+        if not 0.0 < hp < _HORSEMEN_HEAL_THRESHOLD:
+            return
+        # Never divert a healer while a visible living party member is critical.
+        heroes = list(Party.GetHeroes() or [])
+        player_id = int(Player.GetAgentID() or 0)
+        party_ids = {player_id}
+        party_ids.update(int(h.agent_id) for h in heroes)
+        party_ids.update(int(Party.Players.GetAgentIDByLoginNumber(p.login_number) or 0)
+                         for p in Party.GetPlayers() or [])
+        party_hp = [float(Agent.GetHealth(a)) for a in party_ids
+                    if a and Agent.IsValid(a) and Agent.IsAlive(a)]
+        if any(0.0 < value < _HORSEMEN_PARTY_CRITICAL_HP for value in party_hp):
+            return
+        # Resolve only known direct heals. Unknown skills remain with native AI.
+        if not _horsemen_heal_ids:
+            for name in _HORSEMEN_HEAL_NAMES:
+                sid = int(GLOBAL_CACHE.Skill.GetID(name) or 0)
+                if sid > 0:
+                    _horsemen_heal_ids[sid] = name
+        tx, ty = Agent.GetXY(target)
+        candidates = []
+        for index, hero in enumerate(heroes, 1):
+            if int(hero.owner_player_id) != int(Player.GetLoginNumber()):
+                continue
+            aid = int(hero.agent_id)
+            if not Agent.IsValid(aid) or not Agent.IsAlive(aid) or Agent.IsCasting(aid) or Agent.IsKnockedDown(aid):
+                continue
+            if float(Agent.GetHealth(aid)) < 0.50:
+                continue
+            x, y = Agent.GetXY(aid)
+            if (x-tx)**2 + (y-ty)**2 > (float(Range.Spellcast.value)-50.0)**2:
+                continue
+            energy = float(Agent.GetEnergy(aid)) * float(Agent.GetMaxEnergy(aid))
+            raw_bar = SkillBar.GetHeroSkillbar(index)
+            bar = getattr(raw_bar, "skills", raw_bar)
+            for slot, data in enumerate(bar or [], 1):
+                if slot > 8:
+                    break
+                if isinstance(data, dict):
+                    sid = data.get("skill_id", data.get("id", 0))
+                    recharge = data.get("recharge", None)
+                else:
+                    sid = getattr(data, "id", getattr(data, "skill_id", 0))
+                    recharge = getattr(data, "recharge", None)
+                sid = int(getattr(sid, "id", sid) or 0)
+                if sid not in _horsemen_heal_ids or recharge is None or int(recharge) != 0:
+                    continue
+                cost = float(Skill.Data.GetEnergyCost(sid))
+                reserve = 5.0 if hp < _HORSEMEN_EMERGENCY_THRESHOLD else 10.0
+                if energy < cost + reserve:
+                    continue
+                cast_time = float(Skill.Data.GetActivation(sid))
+                candidates.append((aid == _horsemen_heal_last_caster, cast_time, -energy, index, slot, aid, sid))
+        if not candidates:
+            return
+        _, cast_time, _, index, slot, aid, sid = min(candidates)
+        # Do not change the leader target, flags or HeroAI options.
+        SkillBar.HeroUseSkill(target, slot, index)
+        _horsemen_heal_last_caster = aid
+        _horsemen_heal_next_cast = now + max(_HORSEMEN_HEAL_INTERVAL_S, cast_time + float(Skill.Data.GetAftercast(sid)))
+        PySystem.Console.Log(MODULE_NAME, f"[4H Heal] Hero {index}: {_horsemen_heal_ids[sid]} -> Chaos Reaper ({hp:.0%}).", PySystem.Console.MessageType.Info)
+    except Exception as exc:
+        if not _horsemen_heal_error_logged:
+            _horsemen_heal_error_logged = True
+            PySystem.Console.Log(MODULE_NAME, f"[4H Heal] Protection check failed: {exc}", PySystem.Console.MessageType.Warning)
 
 
 def _horsemen_accounts():
@@ -2504,10 +2468,17 @@ def _horsemen_apply_policy() -> None:
             # The one-shot anchor is set in _horsemen_start_staging().
         else:
             options.Following = True
+            point = _horsemen_follower_flags.get(email.lower())
+            if point is not None:
+                options.AllFlag.x = options.AllFlag.y = 0.0
+                options.IsFlagged = True
+                options.FlagPos.x, options.FlagPos.y = point
+                options.FlagFacingAngle = 0.0
 
 
 def _horsemen_start_staging() -> None:
     global _horsemen_policy
+    _horsemen_follower_flags.clear()
     _horsemen_policy = 'staging'
     _horsemen_apply_policy()
     for account, options in _horsemen_accounts():
@@ -2528,8 +2499,38 @@ def _horsemen_start_defense() -> None:
     _horsemen_apply_policy()
 
 
+def _horsemen_clear_flags() -> None:
+    """Release native individual flags and HeroAI account flags."""
+    _horsemen_follower_flags.clear()
+    GLOBAL_CACHE.Party.Heroes.UnflagAllHeroes()
+    for position in range(1, int(GLOBAL_CACHE.Party.GetHeroCount() or 0) + 1):
+        GLOBAL_CACHE.Party.Heroes.UnflagHero(position)
+    for _, options in _horsemen_accounts():
+        options.IsFlagged = False
+        options.FlagPos.x = options.FlagPos.y = 0.0
+        options.AllFlag.x = options.AllFlag.y = 0.0
+        options.Following = True
+
+
+def _horsemen_set_spread() -> None:
+    roster = _imprisoned_slots()
+    if [entry[0] for entry in roster] != list(range(2, 9)):
+        raise RuntimeError('Four Horsemen: party roster slots 2..8 are not available.')
+    _horsemen_start_defense()
+    _horsemen_clear_flags()
+    for (slot, kind, name, target, _aux), (x, y) in zip(roster, HORSEMEN_SPREAD):
+        if kind == 'Hero':
+            GLOBAL_CACHE.Party.Heroes.FlagHero(int(target), x, y)
+        else:
+            _horsemen_follower_flags[str(target.AccountEmail).lower()] = (x, y)
+        _uw_log(f'[4H] C{slot - 1}: {name} ({kind}) -> ({x}, {y})')
+    _horsemen_apply_policy()
+
+
 def _horsemen_restore_policy() -> None:
     global _horsemen_policy
+    if _horsemen_policy is not None:
+        _horsemen_clear_flags()
     for account, options in _horsemen_accounts():
         snapshot = _horsemen_options_snapshot.get(str(account.AccountEmail))
         if snapshot is not None:
@@ -2870,7 +2871,7 @@ def _planner_vanquish_steps(section: str, label: str,
         name = f"{section} - {label} Point {index:02d} ({x}, {y})"
         result.append(_planner_step(
             name,
-            (lambda x=x, y=y, name=name: BT.VanquishNode(steps=[Vec2f(x, y)], name=name, pause_on_combat=True, log=False))
+            (lambda x=x, y=y, name=name: BT.VanquishNode(steps=[Vec2f(x, y)], clear_area_radius=Range.Longbow.value, name=name, pause_on_combat=True, log=False))
             if combat else
             (lambda x=x, y=y: BT.Move(Vec2f(x, y), pause_on_combat=False, log=False)),
         ))
@@ -2883,24 +2884,37 @@ def _planner_action(section: str, label: str,
     return _planner_step(f"{section} - {label}", factory)
 
 
-def _spawn_planner_steps(spawn: int, point: tuple[int, int]) -> list[tuple[str, Callable[[], BehaviorTree]]]:
-    result = []
-    for attempt in range(1, 5):
-        x, y = point
-        result.append(_planner_action(
-            "Restore Planes", f"0{3 + spawn} - Spawn {spawn} - Approach {attempt:02d} ({x}, {y})",
-            lambda x=x, y=y: BT.Move(Vec2f(x, y), log=False),
-        ))
-        result.append(_planner_action(
-            "Restore Planes", f"0{3 + spawn} - Spawn {spawn} - Mindblades check {attempt:02d}",
-            lambda spawn=spawn, attempt=attempt: _wait_for_mindblades(f"Spawn {spawn} check {attempt}"),
-        ))
-        if attempt < 4:
-            result.append(_planner_action(
-                "Restore Planes", f"0{3 + spawn} - Spawn {spawn} - Retry pause {attempt:02d}",
-                lambda: BT.Wait(1_000),
-            ))
-    return result
+def _spawn_planner_steps(
+    spawn: int,
+    point: tuple[int, int],
+) -> list[tuple[str, Callable[[], BehaviorTree]]]:
+    x, y = point
+
+    return [
+        _planner_action(
+            "Restore Planes",
+            f"0{3 + spawn} - Spawn {spawn} - Approach ({x}, {y})",
+            lambda: BT.VanquishNode(
+                steps=[Vec2f(x, y)],
+                clear_area_radius=Range.Spirit.value,
+                log=False,
+            ),
+        ),
+        _planner_action(
+            "Restore Planes",
+            f"0{3 + spawn} - Spawn {spawn} - Clear area",
+            lambda: BT.WaitForClearEnemiesInArea(
+                x=x,
+                y=y,
+                radius=Range.Longbow.value,
+                allowed_alive_enemies=0,
+                stable_clear_ms=15000,
+                keep_player_near_center=False,
+                center_tolerance=750.0,
+                log=True,
+            ),
+        ),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -2926,7 +2940,12 @@ _dhuum_combat_hold = False
 _dhuum_flags_active = False  # Flags start only at planner step 08.
 _dhuum_policy_snapshot: dict[str, tuple[bool, bool, bool]] = {}
 _dhuum_spirit_completed_accounts: set[str] = set()
+# Tracks completed EquipItem commands, not verified equipped items.
 _dhuum_normal_armor_restored: set[str] = set()
+_dhuum_spirit_armor_trees: dict[str, BehaviorTree] = {}
+_dhuum_helper_released: set[str] = set()
+_dhuum_armor_queued_slots: dict[tuple[str, str], set[str]] = {}
+_dhuum_armor_retry_at: dict[str, float] = {}
 _dhuum_rest_100_seen = False
 _dhuum_rest_watch_next = 0.0
 _servants_policy_active = False
@@ -3160,8 +3179,8 @@ def _draw_dhuum_config() -> None:
         PyImGui.separator()
     if not _dhuum_sacrifice_emails:
         PyImGui.text_wrapped('WARNING: choose at least one sacrifice account.')
-    PyImGui.text_wrapped('Equip changes are applied before sacrifice and automatically restored after each follower returns from Spirit Form.')
-    PyImGui.text_wrapped('No Spirit Form threshold blocks the fight. Dhuum Helper stays enabled on sacrifices; HeroAI widget remains ON.')
+    PyImGui.text_wrapped('Normal armor is requested as soon as Spirit Form is detected, before Dhuum Helper can approach the mayor.')
+    PyImGui.text_wrapped('Dhuum Helper is enabled for all accounts during preparation, temporarily disabled on sacrifices before Dhuum, and re-enabled individually after normal armor commands complete. HeroAI stays ON.')
 
 
 def _dhuum_validate_party() -> None:
@@ -3177,6 +3196,8 @@ def _dhuum_validate_party() -> None:
 def _dhuum_flag_groups() -> None:
     global _dhuum_flags_active
     _dhuum_validate_party()
+    if _dhuum_rest_100_seen:
+        return
     # Individual sacrifices ONLY; no survivor/hero immobilization.
     # Allow following until the follower reaches the flag, otherwise some HeroAI
     # clients refuse to navigate (the old Dhuum implementation did exactly this).
@@ -3192,6 +3213,9 @@ def _dhuum_flag_groups() -> None:
         opts.Following = True
         opts.Combat = True
         if email in _dhuum_sacrifice_emails:
+            if _dhuum_has_spirit_form(account) or email in _dhuum_spirit_completed_accounts:
+                opts.Following = not _dhuum_has_spirit_form(account)
+                continue
             opts.IsFlagged = True
             opts.FlagPos.x, opts.FlagPos.y = -15386.0, 17295.0
             opts.FlagFacingAngle = 0.0
@@ -3201,7 +3225,9 @@ def _dhuum_flag_groups() -> None:
     _dhuum_flags_active = True
 
 def _dhuum_start_fight() -> None:
-    global _dhuum_ready, _dhuum_flags_active, _dhuum_combat_hold, _dhuum_rest_100_seen, _dhuum_chest_detected
+    global _dhuum_ready, _dhuum_flags_active, _dhuum_combat_hold, _dhuum_rest_100_seen, _dhuum_chest_detected, _dhuum_rest_watch_next
+    _dhuum_ready = False
+    _dhuum_rest_watch_next = 0.0
     _dhuum_chest_detected = False
     _dhuum_rest_100_seen = False
     _dhuum_validate_party()
@@ -3210,12 +3236,17 @@ def _dhuum_start_fight() -> None:
     _dhuum_policy_snapshot.clear()
     _dhuum_spirit_completed_accounts.clear()
     _dhuum_normal_armor_restored.clear()
+    _dhuum_spirit_armor_trees.clear()
+    _dhuum_helper_released.clear()
+    _dhuum_armor_queued_slots.clear()
+    _dhuum_armor_retry_at.clear()
     for account, opts in _horsemen_accounts():
         _dhuum_policy_snapshot[str(account.AccountEmail).lower()] = (
             bool(opts.Combat), bool(opts.Following), bool(opts.Looting))
     # Never gate combat on Spirit Form; the threshold can deadlock the entire fight.
     _uw_set_combat_policy(True)
-    _uw_log('[Dhuum] Survivor combat enabled immediately; no Spirit Form threshold.')
+    _dhuum_ready = True
+    _uw_log('[Dhuum] Runtime active; survivor combat enabled immediately; no Spirit Form threshold.')
 
 def _dhuum_tick() -> None:
     global _dhuum_rest_100_seen, _dhuum_flags_active, _dhuum_rest_watch_next
@@ -3255,34 +3286,33 @@ def _dhuum_tick() -> None:
         email = str(account.AccountEmail or '').lower()
         if not email or email == str(Player.GetAccountEmail() or '').lower():
             continue
-        # IMPORTANT: never overwrite a spirit's movement to Mayor Alegheri.
-        # Dhuum Helper runs locally on each sacrificed follower.
-        if _dhuum_rest_100_seen:
-            # Keep a returning ghost free after Dhuum Helper completes its dialog.
-            if not _dhuum_has_spirit_form(account):
-                if email in _dhuum_spirit_completed_accounts and email not in _dhuum_normal_armor_restored:
-                    _dhuum_normal_armor_restored.add(email)
-                    _dhuum_switch_armor_profile('normal', only_email=email)
-                opts.Following = True
-                opts.Combat = True
-            continue
-        if email in _dhuum_sacrifice_emails and _dhuum_flags_active:
+        # Observe sacrifices independently of the flag phase and Rest meter.
+        if email in _dhuum_sacrifice_emails:
             if _dhuum_has_spirit_form(account):
-                # Once sacrificed, NEVER reapply the sacrifice flag, even after
-                # Dhuum Helper brings the follower back from Mayor Alegheri.
+                if email not in _dhuum_spirit_completed_accounts:
+                    _uw_log(f'[Dhuum] Spirit Form detected on {email}.')
                 _dhuum_spirit_completed_accounts.add(email)
                 opts.IsFlagged = False
+                opts.FlagPos.x = opts.FlagPos.y = 0.0
+                opts.AllFlag.x = opts.AllFlag.y = 0.0
                 opts.Following = False
+                # The mayor dialogue does NOT remove Spirit Form. Restore armor
+                # now, with the helper still disabled on this follower.
+                _dhuum_tick_spirit_armor(account, email, now)
                 continue
             if email in _dhuum_spirit_completed_accounts:
-                # The follower has returned through Mayor Alegheri: restore
-                # the normal armor once, not after the whole Dhuum fight.
-                if email not in _dhuum_normal_armor_restored:
-                    _dhuum_normal_armor_restored.add(email)
-                    _dhuum_switch_armor_profile('normal', only_email=email)
+                # Also finish a pending equipment transaction if the buff drops.
+                _dhuum_tick_spirit_armor(account, email, now)
                 opts.IsFlagged = False
                 opts.Following = True
                 opts.Combat = True
+                continue
+            if _dhuum_rest_100_seen:
+                opts.IsFlagged = False
+                opts.Following = True
+                opts.Combat = True
+                continue
+            if not _dhuum_flags_active:
                 continue
             opts.IsFlagged = True
             opts.FlagPos.x, opts.FlagPos.y = -15386.0, 17295.0
@@ -3385,6 +3415,10 @@ def _dhuum_finish() -> None:
     _dhuum_policy_snapshot.clear()
     _dhuum_spirit_completed_accounts.clear()
     _dhuum_normal_armor_restored.clear()
+    _dhuum_spirit_armor_trees.clear()
+    _dhuum_helper_released.clear()
+    _dhuum_armor_queued_slots.clear()
+    _dhuum_armor_retry_at.clear()
     _uw_log('[Dhuum] All individual hero/follower flags cleared; follow/combat/loot ON.')
 
 def _dhuum_chest_interaction() -> BehaviorTree:
@@ -3419,62 +3453,140 @@ def _dhuum_chest_interaction() -> BehaviorTree:
     return BT.Subtree(name='Open UW chest on all accounts (Shards)', subtree_fn=_build)
 
 
+def _dhuum_helper_state(*, enabled: bool, sacrifices_only: bool, refs_key: str) -> BehaviorTree:
+    def _build(_node: BehaviorTree.Node) -> BehaviorTree:
+        local = str(Player.GetAccountEmail() or '').strip()
+        recipients = list(dict.fromkeys(
+            str(account.AccountEmail) for account, _opts in _horsemen_accounts()
+            if str(account.AccountEmail or '').strip()
+            and (not sacrifices_only or str(account.AccountEmail).lower() in _dhuum_sacrifice_emails)
+        ))
+        if not sacrifices_only and local and local.lower() not in {e.lower() for e in recipients}:
+            recipients.append(local)
+        if sacrifices_only:
+            _dhuum_validate_party()
+        if not recipients:
+            return BehaviorTree(BehaviorTree.FailerNode(name='No Dhuum Helper recipients'))
+        return BTShared.SendAndWait(
+            command=SharedCommandType.EnableWidget if enabled else SharedCommandType.DisableWidget,
+            extra_data=('Dhuum Helper', '', '', ''), recipients=recipients,
+            include_self=not sacrifices_only, refs_blackboard_key=refs_key,
+            timeout_ms=20_000, poll_interval_ms=100, log=True)
+    return BT.Subtree(name='Enable Dhuum Helper' if enabled else 'Disable Dhuum Helper', subtree_fn=_build)
+
+
 def _dhuum_enable_helper() -> BehaviorTree:
-    def _enable() -> None:
-        sender = str(Player.GetAccountEmail() or '').strip()
-        for account, _opts in _horsemen_accounts():
-            email = str(account.AccountEmail or '').strip()
-            if email.lower() not in _dhuum_sacrifice_emails:
-                continue
-            index = GLOBAL_CACHE.ShMem.SendMessage(
-                sender, email, SharedCommandType.EnableWidget,
-                (0.0, 0.0, 0.0, 0.0), ('Dhuum Helper', '', '', ''))
-            if int(index) < 0:
-                raise RuntimeError(f'Failed to enable Dhuum Helper on {email}')
-            _uw_log(f'[Dhuum] Dhuum Helper requested on sacrificial follower {email}.')
-    return _action('Enable Dhuum Helper (sacrifices only)', _enable)
+    return _dhuum_helper_state(enabled=True, sacrifices_only=False, refs_key='uw_dhuum_helper_prepare_refs')
+
+
+def _dhuum_hold_sacrifice_helpers() -> BehaviorTree:
+    return _dhuum_helper_state(enabled=False, sacrifices_only=True, refs_key='uw_dhuum_helper_hold_refs')
 
 
 def _dhuum_disable_helper() -> BehaviorTree:
-    def _disable() -> None:
-        sender = str(Player.GetAccountEmail() or '').strip()
-        for account, _opts in _horsemen_accounts():
-            email = str(account.AccountEmail or '').strip()
-            if email.lower() in _dhuum_sacrifice_emails:
-                GLOBAL_CACHE.ShMem.SendMessage(
-                    sender, email, SharedCommandType.DisableWidget,
-                    (0.0, 0.0, 0.0, 0.0), ('Dhuum Helper', '', '', ''))
-    return _action('Disable Dhuum Helper after chest', _disable)
+    return _dhuum_helper_state(enabled=False, sacrifices_only=False, refs_key='uw_dhuum_helper_finish_refs')
 
 
-def _dhuum_switch_armor_profile(profile: str, only_email: str | None = None) -> None:
-    """Equip each model ID for one follower or the selected sacrifice group."""
-    sender = str(Player.GetAccountEmail() or '').strip()
-    sent = 0
-    if profile not in ('normal', 'sacrifice') or not sender:
+def _dhuum_tick_spirit_armor(account: object, email: str, now: float) -> None:
+    """Independent per-follower BT: equip normal pieces, THEN enable helper.
+
+    SharedMemory does not expose equipped bag 22. SendAndWait acknowledges
+    handler completion; it cannot prove the game accepted the equipment swap.
+    """
+    if email in _dhuum_helper_released or now < _dhuum_armor_retry_at.get(email, 0.0):
         return
+    tree = _dhuum_spirit_armor_trees.get(email)
+    if tree is None:
+        pieces = _dhuum_armor_entry(email).get('normal', {})
+        try:
+            models = [int(pieces.get(slot, 0) or 0) for slot in _DHUUM_ARMOR_SLOT_LABELS]
+            if len(models) != 5 or any(mid <= 0 for mid in models):
+                raise ValueError('normal armor profile incomplete')
+        except (AttributeError, TypeError, ValueError) as exc:
+            _uw_log(f'[Dhuum] {email}: {exc}; helper held, retrying.', True)
+            _dhuum_armor_retry_at[email] = now + 5.0
+            return
+        recipient = str(account.AccountEmail)
+        children = []
+        if email not in _dhuum_normal_armor_restored:
+            for i, mid in enumerate(models):
+                children.append(BTShared.SendAndWait(
+                    command=SharedCommandType.EquipItem, params=(float(mid), 0.0, 0.0, 0.0),
+                    recipients=[recipient], include_self=False,
+                    refs_blackboard_key=f'uw_spirit_equip_{i}_refs',
+                    timeout_ms=20_000, poll_interval_ms=100, log=True))
+            children.append(_action('Normal armor commands completed',
+                lambda: _dhuum_normal_armor_restored.add(email)))
+            children.append(BT.Wait(1000))
+        children.append(BTShared.SendAndWait(
+            command=SharedCommandType.EnableWidget, extra_data=('Dhuum Helper', '', '', ''),
+            recipients=[recipient], include_self=False, refs_blackboard_key='uw_spirit_helper_refs',
+            timeout_ms=20_000, poll_interval_ms=100, log=True))
+        tree = BT.Sequence(name=f'Restore armor then release Dhuum Helper: {email}', children=children)
+        _dhuum_spirit_armor_trees[email] = tree
+        _uw_log(f'[Dhuum] {email}: restoring normal armor before enabling mayor helper.')
+    try:
+        result = tree.tick()
+    except Exception as exc:
+        _uw_log(f'[Dhuum] {email}: spirit armor transaction error: {exc}', True)
+        result = BehaviorTree.NodeState.FAILURE
+    if result == BehaviorTree.NodeState.SUCCESS:
+        _dhuum_helper_released.add(email)
+        _dhuum_spirit_armor_trees.pop(email, None)
+        _uw_log(f'[Dhuum] {email}: normal armor commands completed; helper enabled (equipped pieces not verified).')
+    elif result == BehaviorTree.NodeState.FAILURE:
+        _dhuum_spirit_armor_trees.pop(email, None)
+        _dhuum_armor_retry_at[email] = now + 2.0
+        _uw_log(f'[Dhuum] {email}: armor/helper command timed out; retrying.', True)
+
+
+def _dhuum_switch_armor_profile(profile: str, only_email: str | None = None) -> bool:
+    """Queue every saved piece; retry rejected queue submissions, not confirmed equips."""
+    sender = str(Player.GetAccountEmail() or '').strip()
+    if profile not in ('normal', 'sacrifice') or not sender:
+        return False
+    matched = False
+    complete = True
+    sent = 0
     for account, _opts in _horsemen_accounts():
         email = str(account.AccountEmail or '').strip().lower()
         if email not in _dhuum_sacrifice_emails:
             continue
         if only_email is not None and email != only_email.lower():
             continue
-        saved = _dhuum_armor_entry(email)
-        pieces = saved.get(profile, {})
-        if not isinstance(pieces, dict) or any(int(pieces.get(slot, 0) or 0) <= 0
-                                               for slot in _DHUUM_ARMOR_SLOT_LABELS):
+        matched = True
+        pieces = _dhuum_armor_entry(email).get(profile, {})
+        try:
+            valid = isinstance(pieces, dict) and all(int(pieces.get(slot, 0) or 0) > 0
+                                                     for slot in _DHUUM_ARMOR_SLOT_LABELS)
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
             _uw_log(f'[Dhuum] {profile} armor incomplete on {email} (need 5 pieces).', True)
+            complete = False
             continue
+        # Per-frame restoration retries only missing submissions. Explicit Planner
+        # requests (including after chest) deliberately send the full set again.
+        queued = (_dhuum_armor_queued_slots.setdefault((email, profile), set())
+                  if only_email is not None else set())
         for slot in _DHUUM_ARMOR_SLOT_LABELS:
-            model_id = int(pieces[slot])
-            index = GLOBAL_CACHE.ShMem.SendMessage(
-                sender, str(account.AccountEmail), SharedCommandType.EquipItem,
-                (float(model_id), 0.0, 0.0, 0.0))
-            if int(index) >= 0:
+            if slot in queued:
+                continue
+            try:
+                index = GLOBAL_CACHE.ShMem.SendMessage(
+                    sender, str(account.AccountEmail), SharedCommandType.EquipItem,
+                    (float(int(pieces[slot])), 0.0, 0.0, 0.0))
+                if int(index) < 0:
+                    raise RuntimeError('EquipItem could not be queued')
+                queued.add(slot)
                 sent += 1
+            except Exception as exc:
+                _uw_log(f'[Dhuum] {profile} armor {slot} queue failed on {email}: {exc}', True)
+        if len(queued) != len(_DHUUM_ARMOR_SLOT_LABELS):
+            complete = False
     if sent:
-        _uw_log(f'[Dhuum] Sent {sent} {profile} armor equip requests.')
-
+        _uw_log(f'[Dhuum] Queued {sent} {profile} armor equip requests (equipment not verified).')
+    return matched and complete
 
 
 def _dhuum_prechest_loot_policy() -> None:
@@ -3598,10 +3710,10 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
                         lambda: _wait_quest_completed(QUEST_DEMON_ASSASSIN, timeout_ms=120_000)),
         _planner_action("Demon Assassin", "05 - Completed", lambda: _record("Deamon Assassin")),
 
-        _planner_action("Restore Planes", "01 - Blacklist Dream Rider",
+        _planner_action("Restore Planes", "00 - Blacklist Banished Dream Rider",
                         lambda: _blacklist("banished dream rider", True)),
-        _planner_action("Restore Planes", "02 - Bypass Rider (13837, -14736)",
-                        lambda: BT.Move(Vec2f(13837, -14736), pause_on_combat=True, log=False)),
+        _planner_action("Restore Planes", "01 - Secure Path (13837, -14736)",
+                        lambda: BT.VanquishNode(steps=[Vec2f(13837, -14736)], pause_on_combat=True, log=False)),
         _planner_action("Restore Planes", "03 - Unblacklist Dream Rider",
                         lambda: _blacklist("banished dream rider", False)),
         *_spawn_planner_steps(1, (13790, -15568)),
@@ -3615,7 +3727,7 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
         _planner_action("The Four Horsemen", "00 - Check Obsidian Guardian blacklist",
                         lambda: _action("Verify live Guardian blacklist", lambda: _uw_scan_blacklists(force=True))),
         _planner_action("The Four Horsemen", "01 - Approach staging point (13473, -12091)",
-                        lambda: BT.VanquishNode(steps=[Vec2f(13473, -12091)], name="Horsemen staging", pause_on_combat=True, log=False)),
+                        lambda: BT.VanquishNode(steps=[Vec2f(13473, -12091)],clear_area_radius=Range.Earshot.value, name="Horsemen staging", pause_on_combat=True, log=False)),
         _planner_action("The Four Horsemen", "02 - Staging settle 10 seconds",
                         lambda: BT.Wait(10_000)),
         _planner_action("The Four Horsemen", "03 - Disable following and loot; anchor followers",
@@ -3627,7 +3739,7 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
         _planner_action("The Four Horsemen", "05 - Accept quest (106)",
                         lambda: _quest_npc(NPC_REAPER, 0x806A01,
                                            QUEST_FOUR_HORSEMEN, "Accept Four Horsemen")),
-        _planner_action("The Four Horsemen", "06 - Spawn settle 32 seconds",
+        _planner_action("The Four Horsemen", "06 - Spawn settle 28 seconds",
                         lambda: BT.Wait(32_000)),
         _planner_action("The Four Horsemen", "07 - Return to Chaos Reaper",
                         lambda: BT.Move(Vec2f(11371, -17990), pause_on_combat=False, log=False)),
@@ -3645,28 +3757,19 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
 
         _planner_action("The Four Horsemen", "10 - Resume following, keep looting off",
                         lambda: _action("4H defense following", _horsemen_start_defense)),
-        _planner_action("The Four Horsemen", "11 - Move to Labyrinth Reaper (-5782, 12819)",
-                        lambda: BT.Move(Vec2f(-5782, 12819), pause_on_combat=False, log=False)),
-        _planner_action("The Four Horsemen", "12 - Teleport settle 1 second",
-                        lambda: BT.Wait(1_000)),
-        _planner_action("The Four Horsemen", "13 - Reaper teleport to Chaos (0x8B)",
+        _planner_action("The Four Horsemen", "11 - Reaper teleport to Chaos (0x8B)",
                         lambda: BT.MoveAndDialogByModelID(
                             NPC_REAPER, dialog_id=0x8B, multi_account=False, log=False)),
-        _planner_action("The Four Horsemen", "14 - Teleport settle 1 second",
+        _planner_action("The Four Horsemen", "12 - Teleport settle 1 second",
                         lambda: BT.Wait(1_000)),
-        _planner_action("The Four Horsemen", "15 - Unflag old positions",
-                        lambda: BT.UnflagAllHeroes(log=False)),
-        # BT.FlagHero distinguishes local hero indices from HeroAI party slots
-        # by total hero count; with mixed players/heroes this is not a reliable
-        # way to flag all party members. FlagAllHeroes explicitly flags all
-        # native heroes and sets the HeroAI group flag for remote accounts.
-        _planner_action("The Four Horsemen", "16 - Flag ALL heroes and multibox followers at defense",
-                        lambda: BT.FlagAllHeroes(
-                            x=HORSEMEN_HOLD_X, y=HORSEMEN_HOLD_Y)),
-        _planner_action("The Four Horsemen", "17 - Move leader to defense position",
+        _planner_action("The Four Horsemen", "13 - Unflag old positions",
+                        lambda: _action("4H clear old flags", _horsemen_clear_flags)),
+        _planner_action("The Four Horsemen", "14 - Assign C1-C7 individual defense flags",
+                        lambda: _action("4H individual spread", _horsemen_set_spread)),
+        _planner_action("The Four Horsemen", "15 - Move leader to defense position",
                         lambda: BT.Move(Vec2f(HORSEMEN_HOLD_X, HORSEMEN_HOLD_Y),
                                         pause_on_combat=False, log=False)),
-        _planner_action("The Four Horsemen", "18 - Hold defense until area clear",
+        _planner_action("The Four Horsemen", "16 - Hold defense until area clear",
                         lambda: BT.WaitForClearEnemiesInArea(
                             x=HORSEMEN_HOLD_X,
                             y=HORSEMEN_HOLD_Y,
@@ -3674,24 +3777,24 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
                             allowed_alive_enemies=0,
                             stable_clear_ms=8000,
                             keep_player_near_center=True,
-                            center_tolerance=500.0,
+                            center_tolerance=100.0,
                             log=False)),
-        _planner_action("The Four Horsemen", "18A - Wait for quest 106 completed",
+        _planner_action("The Four Horsemen", "17A - Wait for quest 106 completed",
                         lambda: _wait_quest_completed(QUEST_FOUR_HORSEMEN, timeout_ms=360_000)),
-        _planner_action("The Four Horsemen", "19 - Clear despawned target",
+        _planner_action("The Four Horsemen", "18 - Clear despawned target",
                         _horsemen_clear_stale_target),
-        _planner_action("The Four Horsemen", "20 - Clear flags",
-                        lambda: BT.UnflagAllHeroes(log=False)),
-        _planner_action("The Four Horsemen", "21 - Recover 10 seconds",
+        _planner_action("The Four Horsemen", "19 - Clear individual flags",
+                        lambda: _action("4H clear individual flags", _horsemen_clear_flags)),
+        _planner_action("The Four Horsemen", "2. - Recover 10 seconds",
                         lambda: BT.Wait(10_000)),
-        _planner_action("The Four Horsemen", "22 - Return to Chaos Reaper",
+        _planner_action("The Four Horsemen", "21 - Return to Chaos Reaper",
                         lambda: BT.Move(Vec2f(11371, -17990), pause_on_combat=False, log=False)),
-        _planner_action("The Four Horsemen", "23 - Claim local reward (0x806A07)",
+        _planner_action("The Four Horsemen", "22 - Claim local reward (0x806A07)",
                         lambda: BT.MoveAndDialogByModelID(
                             NPC_REAPER, dialog_id=0x806A07, multi_account=False, log=False)),
-        _planner_action("The Four Horsemen", "24 - Restore following and looting",
+        _planner_action("The Four Horsemen", "23 - Restore following and looting",
                         lambda: _action("4H restore options", _horsemen_restore_policy)),
-        _planner_action("The Four Horsemen", "25 - Record completion",
+        _planner_action("The Four Horsemen", "24 - Record completion",
                         lambda: _record("The Four Horsemen")),
 
         # Source: Underworld.py Restore_Pools. One named Planner entry per
@@ -3882,26 +3985,8 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
                         lambda: _action('Restore follower following',lambda: _uw_set_follow_policy(True))),
         # Original teleports from the Reaper to Vale before Keeper 2.
         _planner_action('Unwanted Guests','09 - Teleport Vale 0x91',
-                        lambda: BT.MoveAndDialogByModelID(NPC_REAPER,dialog_id=0x91,log=False)),
-        # Vengeful Aatxe remain invulnerable while their Keeper is alive.
-        # NEVER remove their blacklist to clear the choke point.
-        # Use movement-only nodes with obstacle avoidance, retaining the
-        # original Keeper 2 approach coordinates. A true collision blockade
-        # still needs a validated alternate path; do not claim this clears it.
-        _planner_action('Unwanted Guests', '09A - Blacklist Aatxe IDs and pause LEADER combat',
-                        lambda: _action('Start Keeper 2 safe passage',
-                                        lambda: _keeper2_set_leader_combat(False))),
-        _planner_action('Unwanted Guests', '09B - Navigate Keeper 2 (-12953,750) NO combat pause',
-                        lambda: BT.Move(Vec2f(-12953,750), pause_on_combat=False,
-                                        avoid_obstacles=True, log=False)),
-        _planner_action('Unwanted Guests', '09C - Navigate Keeper 2 (-7648.00, 6739.00) NO combat pause',
-                        lambda: BT.Move(Vec2f(-7648.00, 6739.00), pause_on_combat=False,
-                                        avoid_obstacles=True, log=False)),
-        _planner_action('Unwanted Guests', '09D - Keep leader passive while Keeper 2 alive',
-                        lambda: _action('Verify Keeper 2 safety',
-                                        lambda: _keeper2_set_leader_combat(True))),
-        _planner_action('Unwanted Guests', '09E - Focus Keeper 2 until defeat (Fendi style)',
-                        _keeper2_focus_fendi_style),
+                lambda: BT.MoveAndDialogByModelID(NPC_REAPER,dialog_id=0x91,log=False)),
+        *_keeper_approach_steps(2, ((-12953,750),(-7648,6739))),
         _planner_action('Unwanted Guests','10 - Keeper 2 depart (-7589,6801)',
                         lambda: BT.Move(Vec2f(-7589,6801),log=False)),
         *_keeper_approach_steps(3, ((-4095,12964),)),
@@ -3964,6 +4049,8 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
         _planner_action('Dhuum','04 - Wait King in interact range',
                         lambda: _wait_npc_near(UW_KING_ID,1100.,180.,'Wait King Frozenwind')),
         _planner_action('Dhuum','05 - King settle 10 seconds',lambda: BT.Wait(10_000)),
+        _planner_action('Dhuum','05A - Hold Dhuum Helper on sacrifice followers',
+                        _dhuum_hold_sacrifice_helpers),
         _planner_action('Dhuum','06 - Accept Nightmare Cometh (1129)',
                         lambda: _quest_npc(UW_KING_ID,0x846901,UW_QUEST_NIGHTMARE,'Accept Nightmare Cometh')),
         _planner_action('Dhuum','07 - Begin encounter (combat ON, no Spirit threshold)',
@@ -3972,8 +4059,6 @@ def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:
                         lambda: _action('Equip sacrifice armor', lambda: _dhuum_switch_armor_profile('sacrifice'))),
         _planner_action('Dhuum','08 - Flag sacrifices only (survivors free)',
                         lambda: _action('Flag Dhuum groups',_dhuum_flag_groups)),
-        _planner_action('Dhuum','09 - Enable Dhuum Helper on sacrifice followers',
-                        _dhuum_enable_helper),
         _planner_action('Dhuum','09A - Snapshot rare weapon inventory before chest',
                         lambda: _uw_rare_inventory_node(after_chest=False)),
         _planner_action('Dhuum','10 - Move into Dhuum fight (-14007,17287)',
@@ -4111,11 +4196,11 @@ def main() -> None:
         if _uw_pacifist_active: _uw_wrathful_pacifist(False)
         if _dhuum_ready: _dhuum_finish()
     _uw_scan_blacklists()
-    _keeper2_tick_passage()
     _uw_servants_tick()
     _uw_wrathful_tick()
     _dhuum_tick()
     tree.tick()
+    _horsemen_reaper_heal_tick(tree)
     _draw_uw_armor_prep_popup()
     _stats().watch_planner(tree)
     _tick_direct_pcon_upkeep()
