@@ -2962,6 +2962,8 @@ _dhuum_spirit_completed_accounts: set[str] = set()
 # Tracks completed EquipItem commands, not verified equipped items.
 _dhuum_normal_armor_restored: set[str] = set()
 _dhuum_spirit_armor_trees: dict[str, BehaviorTree] = {}
+_dhuum_spirit_detected_at: dict[str, float] = {}
+DHUUM_HELPER_MIN_SPIRIT_SECONDS = 7.0
 _dhuum_helper_released: set[str] = set()
 _dhuum_armor_queued_slots: dict[tuple[str, str], set[str]] = {}
 _dhuum_armor_retry_at: dict[str, float] = {}
@@ -3256,6 +3258,7 @@ def _dhuum_start_fight() -> None:
     _dhuum_spirit_completed_accounts.clear()
     _dhuum_normal_armor_restored.clear()
     _dhuum_spirit_armor_trees.clear()
+    _dhuum_spirit_detected_at.clear()
     _dhuum_helper_released.clear()
     _dhuum_armor_queued_slots.clear()
     _dhuum_armor_retry_at.clear()
@@ -3435,6 +3438,7 @@ def _dhuum_finish() -> None:
     _dhuum_spirit_completed_accounts.clear()
     _dhuum_normal_armor_restored.clear()
     _dhuum_spirit_armor_trees.clear()
+    _dhuum_spirit_detected_at.clear()
     _dhuum_helper_released.clear()
     _dhuum_armor_queued_slots.clear()
     _dhuum_armor_retry_at.clear()
@@ -3514,6 +3518,7 @@ def _dhuum_tick_spirit_armor(account: object, email: str, now: float) -> None:
     """
     if email in _dhuum_helper_released or now < _dhuum_armor_retry_at.get(email, 0.0):
         return
+    detected_at = _dhuum_spirit_detected_at.setdefault(email, now)
     tree = _dhuum_spirit_armor_trees.get(email)
     if tree is None:
         pieces = _dhuum_armor_entry(email).get('normal', {})
@@ -3536,7 +3541,14 @@ def _dhuum_tick_spirit_armor(account: object, email: str, now: float) -> None:
                     timeout_ms=20_000, poll_interval_ms=100, log=True))
             children.append(_action('Normal armor commands completed',
                 lambda: _dhuum_normal_armor_restored.add(email)))
-            children.append(BT.Wait(1000))
+        # Both gates must pass: all five dispatches and at least seven seconds
+        # since first Spirit Form detection, independently for each follower.
+        def _wait_release(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+            if time.monotonic() < detected_at + DHUUM_HELPER_MIN_SPIRIT_SECONDS:
+                return BehaviorTree.NodeState.RUNNING
+            return BehaviorTree.NodeState.SUCCESS
+        children.append(BehaviorTree(BehaviorTree.ActionNode(
+            name='Minimum Spirit Form settle before helper', action_fn=_wait_release, aftercast_ms=0)))
         children.append(BTShared.SendAndWait(
             command=SharedCommandType.EnableWidget, extra_data=('Dhuum Helper', '', '', ''),
             recipients=[recipient], include_self=False, refs_blackboard_key='uw_spirit_helper_refs',
