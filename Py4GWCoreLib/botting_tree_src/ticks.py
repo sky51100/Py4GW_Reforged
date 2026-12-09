@@ -16,6 +16,8 @@ class _BottingTreeTicksHost(Protocol):
     started: bool
     paused: bool
     pause_on_combat: bool
+    pause_planner_on_combat: bool
+    pause_planner_on_looting: bool
     headless_heroai: Any
     planner_tree: BehaviorTree | None
     _last_heroai_state: str | None
@@ -254,14 +256,14 @@ class BottingTreeTicksMixin:
             bb['PLANNER_OWNER'] = PlannerStatus.OWNER_PLANNER.value
             return BehaviorTree.NodeState.RUNNING
 
-        if bb.get('COMBAT_ACTIVE', False) and self.pause_on_combat:
+        if bb.get('COMBAT_ACTIVE', False) and self.pause_on_combat and self.pause_planner_on_combat:
             _mark_planner_paused()
             if self._last_planner_gate_state != 'paused_on_combat':
                 self._last_planner_gate_state = 'paused_on_combat'
             bb['PLANNER_STATUS'] = PlannerStatus.PAUSED_ON_COMBAT.value
             bb['PLANNER_OWNER'] = PlannerStatus.OWNER_HEROAI.value
             return BehaviorTree.NodeState.RUNNING
-        elif bb.get('LOOTING_ACTIVE', False):
+        elif bb.get('LOOTING_ACTIVE', False) and self.pause_planner_on_looting:
             _mark_planner_paused()
             if self._last_planner_gate_state != 'paused_on_looting':
                 self._last_planner_gate_state = 'paused_on_looting'

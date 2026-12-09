@@ -86,8 +86,6 @@ def _fail_log(source: str, message: str, message_type=Console.MessageType.Warnin
 
 DEFAULT_MOVE_TOLERANCE = 150.0
 
-# Set True to display only local-avoidance diagnostic messages.
-SHOW_AVOIDANCE_LOGS = False
 
 class BTMovement:
     """
@@ -206,9 +204,20 @@ class BTMovement:
         pause_on_nearby_enemy_range: float = 0.0,
         allow_strafe_recovery: bool = True,
         allow_waypoint_jitter: bool = True,
+        *,
+        progress_timeout: bool = True,
+        progress_hard_timeout_ms: int | None = None,
+        pause_on_combat_stance: bool = True,
+        log_avoidance: bool = False,
     ) -> BehaviorTree:
         """
         Build a tree that moves the player to target coordinates using autopathing, proactive local avoidance, and runtime recovery logic.
+
+        Integration defaults preserve the existing Work Branch behavior.
+        Set progress_timeout=False for the legacy waypoint watchdog,
+        progress_hard_timeout_ms to override the automatic progress deadline,
+        pause_on_combat_stance=False to rely on the normal combat gates,
+        or log_avoidance=True to enable routine avoidance logs with log=True.
 
         Meta:
             Expose: true
@@ -503,7 +512,7 @@ class BTMovement:
                 # attacking or still in a combat stance. Use existing Agent
                 # APIs rather than treating a nearby idle enemy as combat.
                 player_id = int(Player.GetAgentID() or 0)
-                if player_id > 0 and (
+                if pause_on_combat_stance and player_id > 0 and (
                     Agent.IsAttacking(player_id) or Agent.IsInCombatStance(player_id)
                 ):
                     return "combat_stance"
@@ -692,7 +701,7 @@ class BTMovement:
                 ):
                     node.blackboard["move_avoidance_ignored_target_id"] = agent_id
                     logged_ignored_target_ids = state["avoidance_logged_ignored_target_ids"]
-                    if log and SHOW_AVOIDANCE_LOGS and agent_id not in logged_ignored_target_ids:
+                    if log and log_avoidance and agent_id not in logged_ignored_target_ids:
                         _log(
                             "Move",
                             (
@@ -775,7 +784,7 @@ class BTMovement:
                         now,
                         flag_target=waypoint,
                     )
-                    if log and SHOW_AVOIDANCE_LOGS:
+                    if log and log_avoidance:
                         _log(
                             "Move",
                             f"Local path is clear after avoiding obstacle {previous_blocker_id}; resuming waypoint {waypoint}.",
@@ -846,7 +855,7 @@ class BTMovement:
                     or last_log_ms is None
                     or now - last_log_ms >= 2_000
                 )
-                if log and SHOW_AVOIDANCE_LOGS and log_due:
+                if log and log_avoidance and log_due:
                     _log(
                         "Move",
                         (
@@ -892,7 +901,7 @@ class BTMovement:
                 ):
                     state["avoidance_last_command_ms"] = now
 
-            if log and SHOW_AVOIDANCE_LOGS and (not was_active or previous_blocker_id != int(decision.blocker_id)):
+            if log and log_avoidance and (not was_active or previous_blocker_id != int(decision.blocker_id)):
                 side_name = "left" if decision.side > 0 else "right"
                 _log(
                     "Move",
@@ -1283,7 +1292,7 @@ class BTMovement:
             timeout_state["last_avoidance_target"] = None
             timeout_state["best_avoidance_distance"] = None
 
-        def _timeout(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+        def _timeout_progress(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
             """Fail only after sustained lack of progress (or a bounded hard deadline).
 
             A waypoint may legitimately take longer than 15s.  The old watchdog
@@ -1385,7 +1394,11 @@ class BTMovement:
             # extra time while physically stationary.
             inactivity_budget_ms = max(base_budget_ms, 20_000) if state["avoidance_active"] else base_budget_ms
             # Even repeated lateral detours cannot extend a waypoint forever.
-            hard_budget_ms = max(120_000, max(0, base_budget_ms) * 8)
+            hard_budget_ms = (
+                int(progress_hard_timeout_ms)
+                if progress_hard_timeout_ms is not None and progress_hard_timeout_ms > 0
+                else max(120_000, max(0, base_budget_ms) * 8)
+            )
             timeout_kind = (
                 "waypoint_hard_limit" if elapsed_ms >= hard_budget_ms
                 else "no_progress" if inactivity_budget_ms > 0 and inactivity_ms >= inactivity_budget_ms
@@ -1425,6 +1438,120 @@ class BTMovement:
                 return BehaviorTree.NodeState.FAILURE
 
             return BehaviorTree.NodeState.RUNNING
+
+        def _timeout_legacy(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+            """
+            Watch the active waypoint for movement timeout conditions.
+
+            Meta:
+                Expose: false
+                Audience: advanced
+                Display: Internal Timeout Helper
+                Purpose: Fail the movement routine when waypoint progress exceeds the configured timeout budget.
+                UserDescription: Internal support routine.
+                Notes: Extends the timeout budget during resume recovery and ignores time spent while movement is paused.
+            """
+            from ...Py4GWcorelib import Utils
+
+            if state["completed"] and state["result_state"] == "finished":
+                if log:
+                    _log("Move", f"Timeout watcher finished because movement succeeded ({state['result_reason']}).", message_type=Console.MessageType.Info, log=log)
+                _reset_timeout()
+                return BehaviorTree.NodeState.SUCCESS
+
+            if state["completed"] and state["result_state"] == "failed":
+                if log:
+                    _log("Move", f"Timeout watcher finished because movement failed: {state['result_reason']}.", message_type=Console.MessageType.Info, log=log)
+                _reset_timeout()
+                return BehaviorTree.NodeState.SUCCESS
+
+            if not pause_on_combat:
+                _reset_timeout()
+                return BehaviorTree.NodeState.RUNNING
+
+            pause_reason: str = _get_pause_reason(node)
+            is_paused: bool = bool(pause_reason)
+
+            now: int = Utils.GetBaseTimestamp()
+            pause_epoch = int(node.blackboard.get("MOVE_WATCHDOG_PAUSE_EPOCH", 0) or 0)
+            if timeout_state["planner_pause_epoch"] != pause_epoch:
+                _reset_timeout()
+                timeout_state["planner_pause_epoch"] = pause_epoch
+                return BehaviorTree.NodeState.RUNNING
+
+            if is_paused:
+                _reset_timeout()
+                return BehaviorTree.NodeState.RUNNING
+
+            if state["path_points"] is None or state["path_index"] >= len(state["path_points"]):
+                return BehaviorTree.NodeState.RUNNING
+
+            if timeout_state["waypoint_index"] != state["path_index"]:
+                timeout_state["started_ms"] = now
+                timeout_state["waypoint_index"] = state["path_index"]
+                timeout_state["paused_since_ms"] = None
+                timeout_state["paused_total_ms"] = 0
+                return BehaviorTree.NodeState.RUNNING
+
+            if timeout_state["started_ms"] is None:
+                timeout_state["started_ms"] = now
+                timeout_state["waypoint_index"] = state["path_index"]
+                return BehaviorTree.NodeState.RUNNING
+
+            if state["resume_recovery_restart_pending"]:
+                timeout_state["started_ms"] = now
+                timeout_state["waypoint_index"] = state["path_index"]
+                timeout_state["paused_since_ms"] = None
+                timeout_state["paused_total_ms"] = 0
+                state["resume_recovery_restart_pending"] = False
+                return BehaviorTree.NodeState.RUNNING
+
+            RECOVERY_FACTOR: int = 3
+            elapsed_ms: int = now - cast(int, timeout_state["started_ms"]) - timeout_state["paused_total_ms"]
+            effective_timeout_ms: int = timeout_ms * RECOVERY_FACTOR if state["resume_recovery_active"] else timeout_ms
+            if effective_timeout_ms > 0 and elapsed_ms >= effective_timeout_ms:
+                current_pos: Point2D = Player.GetXY()
+                waypoint: Point2D | None = None
+                distance_to_waypoint: float | None = None
+                if state["path_points"] is not None and 0 <= state["path_index"] < len(state["path_points"]):
+                    waypoint = state["path_points"][state["path_index"]]
+                    distance_to_waypoint = Utils.Distance(current_pos, waypoint)
+                state["failure_details"] = {
+                    "timeout_elapsed_ms": int(elapsed_ms),
+                    "timeout_budget_ms": int(effective_timeout_ms),
+                    "base_timeout_ms": int(timeout_ms),
+                    "paused_total_ms": int(timeout_state["paused_total_ms"]),
+                    "paused_since_ms": timeout_state["paused_since_ms"],
+                    "resume_recovery_active": bool(state["resume_recovery_active"]),
+                    "resume_recovery_reason": state["resume_recovery_reason"],
+                    "current_pause_reason": state["current_pause_reason"],
+                    "current_pos": current_pos,
+                    "current_waypoint": waypoint,
+                    "distance_to_waypoint": distance_to_waypoint,
+                }
+                _fail_log(
+                    "Move",
+                    (
+                        f"Movement timed out after {elapsed_ms}ms on path_index={state['path_index']} "
+                        f"(budget={effective_timeout_ms}ms, base_timeout={timeout_ms}ms, "
+                        f"paused_total={timeout_state['paused_total_ms']}ms, "
+                        f"resume_recovery_active={state['resume_recovery_active']}, "
+                        f"resume_recovery_reason='{state['resume_recovery_reason']}', "
+                        f"current_pause_reason='{state['current_pause_reason']}', "
+                        f"current_pos={current_pos}, "
+                        f"waypoint={waypoint}, distance_to_waypoint={distance_to_waypoint})."
+                    ),
+                )
+                _finalize_move(node, "failed", "timeout")
+                _reset_timeout()
+                return BehaviorTree.NodeState.FAILURE
+
+            return BehaviorTree.NodeState.RUNNING
+
+        def _timeout(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+            if progress_timeout:
+                return _timeout_progress(node)
+            return _timeout_legacy(node)
 
         def _map_transition(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
             """
