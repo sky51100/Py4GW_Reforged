@@ -752,13 +752,18 @@ def has_summoning_sickness(agent_id: int | None = None) -> bool:
         return False
 
 
-def is_active_summoning_stone_ally(agent_id: int) -> bool:
+def is_active_summoning_stone_ally(
+    agent_id: int,
+    owner_ids: set[int] | None = None,
+) -> bool:
     """Return True for a living ally created by a summoning item.
 
     Detection is structural: no summon names or model IDs are required.
     GW exposes summoning-stone allies as party-managed NPC agents, either
     Spirit/Pet (4) or NPC/Minipet (6), while native pets, spirits and minions
     carry their own NPC flags.
+
+    owner_ids is retained for backward compatibility.
     """
     from .Agent import Agent
 
