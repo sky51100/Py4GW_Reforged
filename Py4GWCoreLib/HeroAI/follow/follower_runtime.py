@@ -381,7 +381,7 @@ def execute_follower_follow(
             # never issues a move command, leaving a far-flagged follower
             # standing still even when the leader is far away.
             if ActionQueueManager().IsEmpty("ACTION"):
-                Player.Move(follow_x, follow_y)
+                Player.Move(follow_x, follow_y, avoid_obstacles=True)
                 state.last_follow_move_point = (follow_x, follow_y)
             cached_data.follow_throttle_timer.Reset()
             return follow_active_state
@@ -419,7 +419,7 @@ def execute_follower_follow(
         return BehaviorTree.NodeState.FAILURE
 
     if follow_z == 0 or own_flag_active or all_flag_active:
-        Player.Move(xx, yy)
+        Player.Move(xx, yy, avoid_obstacles=True)
     else:
         ActionQueueManager().AddAction("ACTION", UIManager.Keypress, ControlAction.ControlAction_TargetPartyMember1.value, 0)
         ActionQueueManager().AddAction("ACTION", UIManager.Keypress, ControlAction.ControlAction_Follow.value, 0)
