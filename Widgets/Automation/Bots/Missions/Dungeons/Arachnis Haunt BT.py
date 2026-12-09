@@ -37,7 +37,6 @@ from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared
 
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
 from Sources.Sky.DungeonParty import DungeonPartyConfig
-from Sources.Sky.Support import attach_botting_tree_support
 from Sources.Sky.ConsumableRestockUI import (
     DEFAULT_RESTOCK_DEFAULTS,
     DEFAULT_RESTOCK_ITEM_DEFINITIONS,
@@ -5078,7 +5077,6 @@ def main() -> None:
     tree.tick()
     _tick_direct_pcon_upkeep()
 
-    attach_botting_tree_support(tree)
 
     tree.UI.draw_window(icon_path=TEXTURE,
         main_child_dimensions=(550, 390),

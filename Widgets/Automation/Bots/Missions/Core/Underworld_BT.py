@@ -36,7 +36,6 @@ from Py4GWCoreLib.enums_src.Map_enums import name_to_map_id
 from Py4GWCoreLib.routines_src.behaviourtrees_src.constants.lists import CONSET_UPKEEPS, CONSUMABLE_UPKEEPS as ALL_CONSUMABLE_UPKEEPS
 from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared
 from Sources.Sky.DungeonParty import DungeonPartyConfig
-from Sources.Sky.Support import attach_botting_tree_support
 from Sources.Sky.ConsumableRestockUI import draw_restock_group_grid
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
 from Widgets.System.Messaging import (
@@ -4226,7 +4225,6 @@ def main() -> None:
     _draw_uw_armor_prep_popup()
     _stats().watch_planner(tree)
     _tick_direct_pcon_upkeep()
-    attach_botting_tree_support(tree)
     tree.UI.draw_window(icon_path=MODULE_ICON, iconwidth=80, main_child_dimensions=(550, 380), extra_tabs=[
         ("Party", _party_config.draw_tab),
         ("Config", _draw_run_config),

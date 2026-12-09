@@ -52,7 +52,6 @@ from Py4GWCoreLib.routines_src.behaviourtrees_src.constants.lists import (
 from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared
 from Py4GWCoreLib.Pathing import AutoPathing
 from Sources.Sky.DungeonParty import DungeonPartyConfig
-from Sources.Sky.Support import attach_botting_tree_support
 from Sources.Sky.ConsumableRestockUI import draw_restock_group_grid
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
 from Widgets.System.Messaging import (
@@ -6467,7 +6466,6 @@ def main() -> None:
     _sync_consumable_upkeeps()
     tree.tick()
     _tick_direct_pcon_upkeep()
-    attach_botting_tree_support(tree)
     tree.UI.draw_window(
         icon_path=TEXTURE,
         iconwidth=96,

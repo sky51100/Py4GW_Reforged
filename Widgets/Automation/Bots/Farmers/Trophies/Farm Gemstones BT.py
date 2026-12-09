@@ -29,7 +29,6 @@ from Py4GWCoreLib.py4gwcorelib_src.Settings import Settings
 from Py4GWCoreLib.routines_src.BehaviourTrees import BT as RoutinesBT
 from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
-from Sources.Sky.Support import attach_botting_tree_support
 from Widgets.System.Messaging import get_inventory_count, reset_inventory_count
 
 from Py4GWCoreLib.enums_src.Multiboxing_enums import SharedCommandType
@@ -2147,7 +2146,6 @@ def main() -> None:
 
     tree = ensure_botting_tree()
     tree.tick()
-    attach_botting_tree_support(tree)
     tree.UI.draw_window(icon_path=TEXTURE,
         main_child_dimensions=(550, 390),
         extra_tabs=[("Statistics", _draw_statistics)],

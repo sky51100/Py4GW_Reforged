@@ -32,7 +32,6 @@ from Py4GWCoreLib.routines_src.BehaviourTrees import BT as RoutinesBT
 from Py4GWCoreLib.routines_src.behaviourtrees_src.constants.lists import (
     CONSUMABLE_UPKEEPS,
 )
-from Sources.Sky.Support import attach_botting_tree_support
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
 
 
@@ -4043,7 +4042,6 @@ def main() -> None:
     tree = ensure_botting_tree()
     tree.tick()
     _tick_eotn_loot_diagnostics()
-    attach_botting_tree_support(tree)
     tree.UI.draw_window(
         icon_path=ICON_PATH,
         main_child_dimensions=(550, 350),
