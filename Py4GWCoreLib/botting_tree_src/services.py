@@ -20,6 +20,18 @@ class _SummoningStoneServiceState(TypedDict):
     no_summon_warning_logged: bool
 
 
+class _PartyMemberRecoveryState(TypedDict):
+    target_id: int
+    target_xy: tuple[float, float] | None
+    regroup_xy: tuple[float, float] | None
+    move_tree: BehaviorTree | None
+    next_retry_ms: float
+    last_wait_log_ms: float
+    last_log_key: str
+    map_id: int
+    recovery_started_ms: float | None
+    timed_out_dead_ids: set[int]
+
 class BottingTreeServicesMixin:
     @staticmethod
     def SummoningStonePartyServiceTree(
@@ -167,15 +179,12 @@ class BottingTreeServicesMixin:
                 if probe_now_ms >= float(state.get("next_probe_ms", 0.0) or 0.0):
                     state["next_probe_ms"] = probe_now_ms + 60000.0
                     _log(f"Summon detector loaded from: {has_active_party_summon.__code__.co_filename}")
-                    diagnostic = has_active_party_summon.__globals__.get("summon_detection_diagnostics")
-                    if callable(diagnostic):
-                        try:
-                            for line in diagnostic(max_agents=10):
-                                _log("[SummonProbe] " + line)
-                        except Exception as exc:
-                            _log("[SummonProbe] diagnostic error: " + repr(exc), PySystem.Console.MessageType.Warning)
-                    else:
-                        _log("[SummonProbe] v2 diagnostic missing: loaded Item.py may be outdated.", PySystem.Console.MessageType.Warning)
+                    try:
+                        from ..Item import summon_detection_diagnostics
+                        for line in summon_detection_diagnostics(max_agents=10):
+                            _log("[SummonProbe] " + line)
+                    except Exception as exc:
+                        _log("[SummonProbe] diagnostic error: " + repr(exc), PySystem.Console.MessageType.Warning)
 
             if summon_alive:
                 if bool(state["recovering"]):
@@ -275,6 +284,7 @@ class BottingTreeServicesMixin:
         retry_interval_ms: float = 2000.0,
         wait_log_interval_ms: float = 15000.0,
         log: bool = True,
+        recovery_timeout_ms: float = 60000.0,
     ) -> BehaviorTree:
         """Pause planner progression and regroup safely for a dead party member.
 
@@ -294,7 +304,9 @@ class BottingTreeServicesMixin:
         - all recovery flags are restored as soon as combat resumes, the party is
           alive again, the map changes, or wipe recovery takes ownership.
         """
-        state: dict[str, object] = {
+        from ..routines_src.behaviourtrees_src.party import _TemporaryMultiboxFlags
+
+        state: _PartyMemberRecoveryState = {
             "target_id": 0,
             "target_xy": None,
             "regroup_xy": None,
@@ -302,87 +314,46 @@ class BottingTreeServicesMixin:
             "next_retry_ms": 0.0,
             "last_wait_log_ms": 0.0,
             "last_log_key": "",
-            "flag_originals": {},
-            "flag_positions": {},
+            "map_id": 0,
+            "recovery_started_ms": None,
+            "timed_out_dead_ids": set(),
         }
 
         safe_distance = max(1.0, float(regroup_distance))
         tolerance = max(1.0, float(move_tolerance))
         retry_ms = max(100.0, float(retry_interval_ms))
         wait_log_ms = max(1000.0, float(wait_log_interval_ms))
+        timeout_ms = max(1000.0, float(recovery_timeout_ms))
+        corpse_retarget_distance = max(100.0, tolerance)
 
         def _log(message: str, message_type=PySystem.Console.MessageType.Info) -> None:
             if log:
                 PySystem.Console.Log("PartyMemberRecoveryService", message, message_type)
 
+        warning_times: dict[str, float] = {}
+
+        def _warn(message: str) -> None:
+            now = time.monotonic()
+            if now - warning_times.get(message, float("-inf")) < 15.0:
+                return
+            if len(warning_times) >= 128:
+                warning_times.clear()
+            warning_times[message] = now
+            PySystem.Console.Log("PartyMemberRecoveryService", message, PySystem.Console.MessageType.Warning)
+
+        flags = _TemporaryMultiboxFlags(_warn)
+
         def _enabled() -> bool:
             try:
                 return bool(enabled() if callable(enabled) else enabled)
-            except Exception:
+            except Exception as exc:
+                _warn(f"_enabled: {exc}")
                 return False
 
-        def _is_our_position(x: float, y: float, positions: set[tuple[float, float]]) -> bool:
-            return any(
-                abs(float(x) - px) <= 1.0 and abs(float(y) - py) <= 1.0
-                for px, py in positions
-            )
-
         def _restore_remote_flags() -> None:
-            originals: dict[str, tuple[bool, float, float, float, float, float]] = state["flag_originals"]  # type: ignore[assignment]
-            positions_by_email: dict[str, set[tuple[float, float]]] = state["flag_positions"]  # type: ignore[assignment]
-            restored = 0
-            preserved = 0
-            try:
-                for email, previous in list(originals.items()):
-                    try:
-                        options = GLOBAL_CACHE.ShMem.GetHeroAIOptionsFromEmail(email)
-                        positions = positions_by_email.get(email, set())
-                        if options is None or not positions:
-                            continue
-                        # Only undo a flag that is still one of ours.  A manual
-                        # user unflag/reflag performed during recovery wins.
-                        if (
-                            not bool(options.IsFlagged)
-                            or not _is_our_position(
-                                float(options.FlagPos.x),
-                                float(options.FlagPos.y),
-                                positions,
-                            )
-                        ):
-                            preserved += 1
-                            continue
-                        (
-                            old_flagged,
-                            old_x,
-                            old_y,
-                            old_follow_x,
-                            old_follow_y,
-                            old_follow_z,
-                        ) = previous
-                        options.IsFlagged = bool(old_flagged)
-                        options.FlagPos.x = float(old_x)
-                        options.FlagPos.y = float(old_y)
-                        if _is_our_position(
-                            float(options.FollowPos.x),
-                            float(options.FollowPos.y),
-                            positions,
-                        ):
-                            options.FollowPos.x = float(old_follow_x)
-                            options.FollowPos.y = float(old_follow_y)
-                            options.FollowPos.z = float(old_follow_z)
-                        restored += 1
-                    except Exception as exc:
-                        _log(
-                            f"Unable to restore follower recovery flag: {exc}",
-                            PySystem.Console.MessageType.Warning,
-                        )
-                if restored or preserved:
-                    _log(
-                        f"Recovery flag cleanup: restored={restored}, preserved_user_flags={preserved}."
-                    )
-            finally:
-                originals.clear()
-                positions_by_email.clear()
+            restored, preserved = flags.restore()
+            if restored or preserved:
+                _log(f"Recovery flag cleanup: restored={restored}, preserved_user_flags={preserved}.")
 
         def _clear_target(*, restore_flags: bool = True) -> None:
             if restore_flags:
@@ -391,7 +362,8 @@ class BottingTreeServicesMixin:
             if move_tree is not None:
                 try:
                     move_tree.reset()
-                except Exception:
+                except Exception as exc:
+                    _warn(f"_clear_target: {exc}")
                     pass
             state["target_id"] = 0
             state["target_xy"] = None
@@ -400,7 +372,8 @@ class BottingTreeServicesMixin:
             state["next_retry_ms"] = 0.0
             state["last_wait_log_ms"] = 0.0
 
-        def _set_blackboard(node: BehaviorTree.Node, *, active: bool, target_id: int = 0) -> None:
+        def _set_blackboard(node: BehaviorTree.Node, *, active: bool, target_id: int = 0, released: bool = False) -> None:
+            node.blackboard["party_member_recovery_released"] = released
             node.blackboard["party_member_recovery_active"] = bool(active)
             node.blackboard["party_member_recovery_target_id"] = int(target_id)
 
@@ -434,7 +407,8 @@ class BottingTreeServicesMixin:
                         agent_ids.append(agent_id)
 
                 return agent_ids, expected_size
-            except Exception:
+            except Exception as exc:
+                _warn(f"_party_member_agent_ids: {exc}")
                 return [], 0
 
         def _member_label(agent_id: int) -> str:
@@ -444,7 +418,8 @@ class BottingTreeServicesMixin:
                 name = str(Agent.GetNameByID(int(agent_id)) or "").strip()
                 if name:
                     return name
-            except Exception:
+            except Exception as exc:
+                _warn(f"_member_label: {exc}")
                 pass
             return f"agent {int(agent_id)}"
 
@@ -454,10 +429,12 @@ class BottingTreeServicesMixin:
             try:
                 from ..botting_src.helpers_src.HeroAICombatRange import hero_ai_combat_detected
                 return bool(hero_ai_combat_detected(include_party=True))
-            except Exception:
+            except Exception as exc:
+                _warn(f"_combat_active: {exc}")
                 try:
                     return bool(Routines.Checks.Agents.InDanger())
-                except Exception:
+                except Exception as exc:
+                    _warn(f"_combat_active: {exc}")
                     return False
 
         def _safe_regroup_position(
@@ -476,7 +453,8 @@ class BottingTreeServicesMixin:
                 try:
                     ax, ay = Agent.GetXY(local_id)
                     anchor = (float(ax), float(ay))
-                except Exception:
+                except Exception as exc:
+                    _warn(f"_safe_regroup_position: {exc}")
                     anchor = None
 
             if anchor is None:
@@ -488,7 +466,8 @@ class BottingTreeServicesMixin:
                     try:
                         ax, ay = Agent.GetXY(agent_id)
                         ax, ay = float(ax), float(ay)
-                    except Exception:
+                    except Exception as exc:
+                        _warn(f"_safe_regroup_position: {exc}")
                         continue
                     distance_sq = (ax - cx) ** 2 + (ay - cy) ** 2
                     if best_distance_sq is None or distance_sq < best_distance_sq:
@@ -507,66 +486,10 @@ class BottingTreeServicesMixin:
             scale = safe_distance / length
             return (cx + dx * scale, cy + dy * scale)
 
-        def _flag_living_remote_accounts(
-            regroup_xy: tuple[float, float],
-            dead_ids: list[int],
-            member_ids: list[int],
-        ) -> None:
-            from ..Player import Player
-
-            try:
-                local_party_id = int(GLOBAL_CACHE.Party.GetPartyID() or 0)
-                if local_party_id <= 0:
-                    return
-                local_id = int(Player.GetAgentID() or 0)
-                known_members = {int(agent_id) for agent_id in member_ids}
-                dead_members = {int(agent_id) for agent_id in dead_ids}
-                originals: dict[str, tuple[bool, float, float, float, float, float]] = state["flag_originals"]  # type: ignore[assignment]
-                positions_by_email: dict[str, set[tuple[float, float]]] = state["flag_positions"]  # type: ignore[assignment]
-
-                pairs = GLOBAL_CACHE.ShMem.GetAllActiveAccountHeroAIPairs(sort_results=False)
-                for account, options in pairs or []:
-                    if account is None or options is None or not bool(getattr(account, "IsSlotActive", False)):
-                        continue
-                    if bool(getattr(account, "IsHero", False)) or bool(getattr(account, "IsNPC", False)):
-                        continue
-                    party_id = int(getattr(getattr(account, "AgentPartyData", None), "PartyID", 0) or 0)
-                    if party_id != local_party_id:
-                        continue
-                    agent_id = int(getattr(getattr(account, "AgentData", None), "AgentID", 0) or 0)
-                    if (
-                        agent_id <= 0
-                        or agent_id == local_id
-                        or agent_id not in known_members
-                        or agent_id in dead_members
-                    ):
-                        continue
-                    email = str(getattr(account, "AccountEmail", "") or "").strip()
-                    if not email:
-                        continue
-
-                    if email not in originals:
-                        originals[email] = (
-                            bool(options.IsFlagged),
-                            float(options.FlagPos.x),
-                            float(options.FlagPos.y),
-                            float(options.FollowPos.x),
-                            float(options.FollowPos.y),
-                            float(options.FollowPos.z),
-                        )
-
-                    positions_by_email.setdefault(email, set()).add(regroup_xy)
-                    options.FlagPos.x = float(regroup_xy[0])
-                    options.FlagPos.y = float(regroup_xy[1])
-                    options.IsFlagged = True
-                    # This also lets remote followers recover a dead leader.
-                    options.FollowPos.x = float(regroup_xy[0])
-                    options.FollowPos.y = float(regroup_xy[1])
-            except Exception as exc:
-                _log(
-                    f"Follower recovery positioning failed: {exc}",
-                    PySystem.Console.MessageType.Warning,
-                )
+        def _reset_episode() -> None:
+            flags.reset_episode()
+            state["recovery_started_ms"] = None
+            state["timed_out_dead_ids"].clear()
 
         def _tick(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
             from ..Agent import Agent
@@ -576,7 +499,8 @@ class BottingTreeServicesMixin:
 
             if not _enabled():
                 _clear_target(restore_flags=True)
-                _set_blackboard(node, active=False)
+                _reset_episode()
+                _set_blackboard(node, active=False, released=True)
                 state["last_log_key"] = ""
                 return BehaviorTree.NodeState.RUNNING
 
@@ -587,9 +511,18 @@ class BottingTreeServicesMixin:
                 or not GLOBAL_CACHE.Party.IsPartyLoaded()
             ):
                 _clear_target(restore_flags=True)
+                _reset_episode()
+                state["map_id"] = 0
                 _set_blackboard(node, active=False)
                 state["last_log_key"] = ""
                 return BehaviorTree.NodeState.RUNNING
+
+            map_id = int(Map.GetMapID() or 0)
+            if state["map_id"] != map_id:
+                _clear_target(restore_flags=True)
+                _reset_episode()
+                state["map_id"] = map_id
+                state["last_log_key"] = ""
 
             member_ids, expected_size = _party_member_agent_ids()
             if not member_ids:
@@ -601,10 +534,87 @@ class BottingTreeServicesMixin:
             if not dead_ids:
                 was_active = bool(node.blackboard.get("party_member_recovery_active", False))
                 _clear_target(restore_flags=True)
+                _reset_episode()
                 _set_blackboard(node, active=False)
                 if was_active:
                     _log("Every party member is alive. Planner recovery released.", PySystem.Console.MessageType.Success)
                 state["last_log_key"] = ""
+                return BehaviorTree.NodeState.RUNNING
+
+            # A total wipe belongs exclusively to the existing wipe service.
+            if (
+                (len(dead_ids) >= len(member_ids) and expected_size > 0 and len(member_ids) >= expected_size)
+                or Routines.Checks.Party.IsPartyWiped()
+                or bool(node.blackboard.get("party_wipe_recovery_active", False))
+            ):
+                _clear_target(restore_flags=True)
+                _set_blackboard(node, active=False)
+                _reset_episode()
+                state["last_log_key"] = "wipe"
+                return BehaviorTree.NodeState.RUNNING
+
+            dead_set = set(dead_ids)
+            # After timeout, do not immediately re-enter recovery for the same
+            # unresolved casualties. A new death can start a fresh attempt.
+            if state["timed_out_dead_ids"]:
+                state["timed_out_dead_ids"].intersection_update(dead_set)
+                if dead_set <= state["timed_out_dead_ids"]:
+                    _set_blackboard(node, active=False, released=True)
+                    return BehaviorTree.NodeState.RUNNING
+                state["timed_out_dead_ids"].clear()
+                state["recovery_started_ms"] = None
+
+            dead_labels = tuple(_member_label(agent_id) for agent_id in dead_ids)
+            _set_blackboard(node, active=True, target_id=int(state["target_id"] or 0))
+
+            # Dungeon-specific mechanics may temporarily block resurrection
+            # recovery without taking ownership of movement/flags themselves.
+            # The shared service remains the sole owner of corpse regrouping.
+            if bool(node.blackboard.get("party_member_recovery_blocked", False)):
+                reason = str(
+                    node.blackboard.get("party_member_recovery_block_reason", "external recovery blocker")
+                    or "external recovery blocker"
+                )
+                _clear_target(restore_flags=True)
+                _set_blackboard(node, active=True)
+                state["recovery_started_ms"] = None
+                key = "blocked:" + reason
+                if state["last_log_key"] != key:
+                    _log(
+                        f"Dead member recovery blocked by {reason}; recovery flags cleared and recovery postponed. "
+                        f"Dead: {', '.join(dead_labels)}."
+                    )
+                    state["last_log_key"] = key
+                return BehaviorTree.NodeState.RUNNING
+
+            # Partial death freezes the planner immediately, but corpse recovery
+            # must never compete with HeroAI combat movement.
+            if _combat_active(node):
+                _clear_target(restore_flags=True)
+                _set_blackboard(node, active=True)
+                state["recovery_started_ms"] = None
+                key = "combat"
+                if state["last_log_key"] != key:
+                    _log(
+                        f"Dead member detected during combat; recovery flags cleared and recovery postponed. Dead: {', '.join(dead_labels)}."
+                    )
+                    state["last_log_key"] = key
+                return BehaviorTree.NodeState.RUNNING
+
+            now_ms = time.monotonic() * 1000.0
+            started_ms = state["recovery_started_ms"]
+            if started_ms is None:
+                state["recovery_started_ms"] = now_ms
+            elif now_ms - started_ms >= timeout_ms:
+                _clear_target(restore_flags=True)
+                state["timed_out_dead_ids"] = dead_set
+                state["recovery_started_ms"] = None
+                _set_blackboard(node, active=False, released=True)
+                _log(
+                    f"Recovery timed out after {timeout_ms / 1000.0:.1f}s out of combat; "
+                    f"releasing planner with unresolved members: {', '.join(dead_labels)}.",
+                    PySystem.Console.MessageType.Warning,
+                )
                 return BehaviorTree.NodeState.RUNNING
 
             # If party membership is still resolving, never issue remote flags.
@@ -621,57 +631,13 @@ class BottingTreeServicesMixin:
                     state["last_log_key"] = key
                 return BehaviorTree.NodeState.RUNNING
 
-            # A total wipe belongs exclusively to the existing wipe service.
-            if (
-                len(dead_ids) >= len(member_ids)
-                or Routines.Checks.Party.IsPartyWiped()
-                or bool(node.blackboard.get("party_wipe_recovery_active", False))
-            ):
-                _clear_target(restore_flags=True)
-                _set_blackboard(node, active=False)
-                state["last_log_key"] = "wipe"
-                return BehaviorTree.NodeState.RUNNING
-
-            dead_labels = tuple(_member_label(agent_id) for agent_id in dead_ids)
-            _set_blackboard(node, active=True, target_id=int(state["target_id"] or 0))
-
-            # Dungeon-specific mechanics may temporarily block resurrection
-            # recovery without taking ownership of movement/flags themselves.
-            # The shared service remains the sole owner of corpse regrouping.
-            if bool(node.blackboard.get("party_member_recovery_blocked", False)):
-                reason = str(
-                    node.blackboard.get("party_member_recovery_block_reason", "external recovery blocker")
-                    or "external recovery blocker"
-                )
-                _clear_target(restore_flags=True)
-                _set_blackboard(node, active=True)
-                key = "blocked:" + reason + ":" + "|".join(dead_labels)
-                if state["last_log_key"] != key:
-                    _log(
-                        f"Dead member recovery blocked by {reason}; recovery flags cleared and recovery postponed. "
-                        f"Dead: {', '.join(dead_labels)}."
-                    )
-                    state["last_log_key"] = key
-                return BehaviorTree.NodeState.RUNNING
-
-            # Partial death freezes the planner immediately, but corpse recovery
-            # must never compete with HeroAI combat movement.
-            if _combat_active(node):
-                _clear_target(restore_flags=True)
-                _set_blackboard(node, active=True)
-                key = "combat:" + "|".join(dead_labels)
-                if state["last_log_key"] != key:
-                    _log(
-                        f"Dead member detected during combat; recovery flags cleared and recovery postponed. Dead: {', '.join(dead_labels)}."
-                    )
-                    state["last_log_key"] = key
-                return BehaviorTree.NodeState.RUNNING
-
             local_id = int(Player.GetAgentID() or 0)
             local_alive = local_id > 0 and local_id not in dead_ids and Agent.IsAlive(local_id)
 
             if local_id in dead_ids:
                 target_id = local_id
+            elif state["target_id"] in dead_ids:
+                target_id = state["target_id"]
             elif local_alive:
                 try:
                     px, py = Agent.GetXY(local_id)
@@ -682,7 +648,8 @@ class BottingTreeServicesMixin:
                             + (float(Agent.GetXY(agent_id)[1]) - float(py)) ** 2
                         ),
                     )
-                except Exception:
+                except Exception as exc:
+                    _warn(f"_tick: {exc}")
                     target_id = int(dead_ids[0])
             else:
                 target_id = int(dead_ids[0])
@@ -690,12 +657,15 @@ class BottingTreeServicesMixin:
             try:
                 tx, ty = Agent.GetXY(target_id)
                 target_xy = (float(tx), float(ty))
-            except Exception:
+            except Exception as exc:
+                _warn(f"_tick: {exc}")
                 return BehaviorTree.NodeState.RUNNING
 
+            previous_xy = state["target_xy"]
             if (
-                int(state["target_id"] or 0) != target_id
-                or state["target_xy"] != target_xy
+                state["target_id"] != target_id
+                or previous_xy is None
+                or math.hypot(target_xy[0] - previous_xy[0], target_xy[1] - previous_xy[1]) >= corpse_retarget_distance
                 or state["regroup_xy"] is None
             ):
                 regroup_xy = _safe_regroup_position(target_xy, local_id, dead_ids, member_ids)
@@ -705,7 +675,8 @@ class BottingTreeServicesMixin:
                 if move_tree is not None:
                     try:
                         move_tree.reset()
-                    except Exception:
+                    except Exception as exc:
+                        _warn(f"_tick: {exc}")
                         pass
                 state["target_id"] = target_id
                 state["target_xy"] = target_xy
@@ -727,11 +698,15 @@ class BottingTreeServicesMixin:
             if _combat_active(node):
                 _clear_target(restore_flags=True)
                 _set_blackboard(node, active=True)
-                state["last_log_key"] = "combat:" + "|".join(dead_labels)
+                state["recovery_started_ms"] = None
+                state["last_log_key"] = "combat"
                 return BehaviorTree.NodeState.RUNNING
 
             _set_blackboard(node, active=True, target_id=target_id)
-            _flag_living_remote_accounts(regroup_xy, dead_ids, member_ids)
+            try:
+                flags.sync(regroup_xy, dead_ids, member_ids)
+            except Exception as exc:
+                _warn(f"Follower recovery positioning failed: {exc}")
 
             if not local_alive:
                 state["last_log_key"] = "recovering:" + "|".join(dead_labels)
@@ -741,7 +716,8 @@ class BottingTreeServicesMixin:
                 px, py = Agent.GetXY(local_id)
                 corpse_distance = math.hypot(float(px) - target_xy[0], float(py) - target_xy[1])
                 regroup_gap = math.hypot(float(px) - regroup_xy[0], float(py) - regroup_xy[1])
-            except Exception:
+            except Exception as exc:
+                _warn(f"_tick: {exc}")
                 return BehaviorTree.NodeState.RUNNING
 
             now_ms = time.monotonic() * 1000.0
@@ -750,7 +726,8 @@ class BottingTreeServicesMixin:
                 if move_tree is not None:
                     try:
                         move_tree.reset()
-                    except Exception:
+                    except Exception as exc:
+                        _warn(f"_tick: {exc}")
                         pass
                 state["move_tree"] = None
                 if now_ms - float(state["last_wait_log_ms"] or 0.0) >= wait_log_ms:
@@ -789,7 +766,8 @@ class BottingTreeServicesMixin:
             if _combat_active(node):
                 _clear_target(restore_flags=True)
                 _set_blackboard(node, active=True)
-                state["last_log_key"] = "combat:" + "|".join(dead_labels)
+                state["recovery_started_ms"] = None
+                state["last_log_key"] = "combat"
                 return BehaviorTree.NodeState.RUNNING
 
             if result == BehaviorTree.NodeState.FAILURE:
@@ -806,8 +784,17 @@ class BottingTreeServicesMixin:
             state["last_log_key"] = "recovering:" + "|".join(dead_labels)
             return BehaviorTree.NodeState.RUNNING
 
+        class _RecoveryActionNode(BehaviorTree.ActionNode):
+            def reset(self) -> None:
+                _clear_target(restore_flags=True)
+                _reset_episode()
+                state["map_id"] = 0
+                state["last_log_key"] = ""
+                _set_blackboard(self, active=False)
+                super().reset()
+
         return BehaviorTree(
-            BehaviorTree.ActionNode(
+            _RecoveryActionNode(
                 name="PartyMemberRecoveryService",
                 action_fn=_tick,
                 aftercast_ms=100,

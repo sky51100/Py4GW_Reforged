@@ -42,6 +42,7 @@ class _BottingTreeTicksHost(Protocol):
     def RestoreAccountIsolation(self) -> bool: ...
     def _release_runtime_state(self) -> None: ...
     def GetNamedPlannerStepNames(self) -> list[str]: ...
+    def GetServiceTreeNames(self) -> list[str]: ...
 
 
 class BottingTreeTicksMixin:
@@ -240,8 +241,12 @@ class BottingTreeTicksMixin:
         # Freeze the planner immediately, including the first frame before the
         # parallel service branch has published its active flag.
         if (
-            bool(bb.get('party_member_recovery_active', False))
-            or Routines.Checks.Party.IsPartyMemberDead()
+            'PartyMemberRecoveryService' in self.GetServiceTreeNames()
+            and not bool(bb.get('party_member_recovery_released', False))
+            and (
+                bool(bb.get('party_member_recovery_active', False))
+                or Routines.Checks.Party.IsPartyMemberDead()
+            )
         ):
             _mark_planner_paused()
             bb['PLANNER_STATUS'] = 'PAUSED: Party member recovery'

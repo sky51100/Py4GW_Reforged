@@ -39,11 +39,45 @@ class _BottingTreeSummoningServiceHost(Protocol):
     ) -> BehaviorTree: ...
 
 
+class _BottingTreeMemberRecoveryHost(Protocol):
+    _service_steps: list[tuple[str, Callable[[], object] | object]]
+    _service_trees: list[tuple[str, BehaviorTree]]
+
+    def _coerce_runtime_tree(
+        self,
+        subtree_or_builder: Callable[[], object] | object,
+    ) -> BehaviorTree: ...
+
+    def _rebuild_root_tree(self) -> None: ...
+
+    def AddServiceTree(
+        self,
+        name: str,
+        subtree_or_builder: Callable[[], object] | object,
+    ) -> None: ...
+
+    @staticmethod
+    def PartyMemberRecoveryServiceTree(
+        enabled: bool | Callable[[], bool] = True,
+        regroup_distance: float = 500.0,
+        move_tolerance: float = 100.0,
+        retry_interval_ms: float = 2000.0,
+        wait_log_interval_ms: float = 15000.0,
+        log: bool = True,
+        recovery_timeout_ms: float = 60000.0,
+    ) -> BehaviorTree: ...
+
 class BottingTreeUpkeepMixin:
+    def _reset_party_member_recovery(self) -> None:
+        for service_name, service_tree in self._service_trees:
+            if service_name == 'PartyMemberRecoveryService':
+                service_tree.reset()
+
     def SetServiceTrees(
         self,
         steps: Sequence[tuple[str, Callable[[], object] | object]],
     ):
+        self._reset_party_member_recovery()
         self._service_steps = list(steps)
         self._service_trees = [
             (step_name, self._coerce_runtime_tree(subtree_or_builder))
@@ -57,6 +91,7 @@ class BottingTreeUpkeepMixin:
         self._rebuild_root_tree()
 
     def ClearServiceTrees(self):
+        self._reset_party_member_recovery()
         self._service_steps = []
         self._service_trees = []
         self._rebuild_root_tree()
@@ -134,7 +169,7 @@ class BottingTreeUpkeepMixin:
         self.AddServiceTree('SummoningStonePartyService', subtree_or_builder)
 
     def AddPartyMemberRecoveryService(
-        self,
+        self: _BottingTreeMemberRecoveryHost,
         *,
         enabled: bool | Callable[[], bool] = True,
         regroup_distance: float = 500.0,
@@ -142,6 +177,7 @@ class BottingTreeUpkeepMixin:
         retry_interval_ms: float = 2000.0,
         wait_log_interval_ms: float = 15000.0,
         log: bool = True,
+        recovery_timeout_ms: float = 60000.0,
     ) -> None:
         self.AddServiceTree(
             'PartyMemberRecoveryService',
@@ -152,11 +188,12 @@ class BottingTreeUpkeepMixin:
                 retry_interval_ms=retry_interval_ms,
                 wait_log_interval_ms=wait_log_interval_ms,
                 log=log,
+                recovery_timeout_ms=recovery_timeout_ms,
             ),
         )
 
     def EnsurePartyMemberRecoveryService(
-        self,
+        self: _BottingTreeMemberRecoveryHost,
         *,
         enabled: bool | Callable[[], bool] = True,
         regroup_distance: float = 500.0,
@@ -164,6 +201,7 @@ class BottingTreeUpkeepMixin:
         retry_interval_ms: float = 2000.0,
         wait_log_interval_ms: float = 15000.0,
         log: bool = True,
+        recovery_timeout_ms: float = 60000.0,
     ) -> None:
         subtree_or_builder = lambda: self.PartyMemberRecoveryServiceTree(
             enabled=enabled,
@@ -172,10 +210,12 @@ class BottingTreeUpkeepMixin:
             retry_interval_ms=retry_interval_ms,
             wait_log_interval_ms=wait_log_interval_ms,
             log=log,
+            recovery_timeout_ms=recovery_timeout_ms,
         )
         for index, (service_name, _existing) in enumerate(self._service_steps):
             if service_name != 'PartyMemberRecoveryService':
                 continue
+            self._service_trees[index][1].reset()
             self._service_steps[index] = (service_name, subtree_or_builder)
             self._service_trees[index] = (service_name, self._coerce_runtime_tree(subtree_or_builder))
             self._rebuild_root_tree()
