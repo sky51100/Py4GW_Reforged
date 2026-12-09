@@ -79,7 +79,6 @@ INVENTORY_BAG_IDS = frozenset((1, 2, 3, 4))
 ID_KIT_MODEL_IDS = (int(ModelID.Superior_Identification_Kit.value),)
 SALVAGE_KIT_MODEL_IDS = (int(ModelID.Superior_Salvage_Kit.value),)
 MERCHANT_RULES_WIDGET_NAME = "MerchantRules"
-INVENTORY_PLUS_WIDGET_NAME = "InventoryPlus"
 
 INVENTORY_TRAVEL_REGION = 2
 INVENTORY_TRAVEL_DISTRICT = 1
@@ -1539,27 +1538,17 @@ def InventoryCheckAndMaintenance() -> BehaviorTree:
 
         # The first branch is the normal attempt. If anything in it fails
         # (MerchantRules, refresh query, or threshold validation), the fallback
-        # branch restores both widgets and returns FAILURE so the selector can
+        # branch disables MerchantRules and returns FAILURE so the selector can
         # try the next maintenance attempt.
         normal_attempt = BT.Sequence(
             name=f"Inventory Maintenance Attempt {attempt} - Run",
             children=[
-                _send_widget_state(
-                    INVENTORY_PLUS_WIDGET_NAME,
-                    False,
-                    f"{key}_inventoryplus_off",
-                ),
                 _send_widget_state(
                     MERCHANT_RULES_WIDGET_NAME,
                     True,
                     f"{key}_merchant_on",
                 ),
                 _run_merchant_rules(key),
-                _send_widget_state(
-                    INVENTORY_PLUS_WIDGET_NAME,
-                    True,
-                    f"{key}_inventoryplus_on",
-                ),
                 BT.Wait(INVENTORY_SNAPSHOT_SETTLE_MS),
                 _query_all_inventory_states_node(
                     f"Refresh Inventory Attempt {attempt}"
@@ -1578,11 +1567,6 @@ def InventoryCheckAndMaintenance() -> BehaviorTree:
         cleanup_failure = BT.Sequence(
             name=f"Inventory Maintenance Attempt {attempt} - Cleanup Failure",
             children=[
-                _send_widget_state(
-                    INVENTORY_PLUS_WIDGET_NAME,
-                    True,
-                    f"{key}_inventoryplus_restore",
-                ),
                 _send_widget_state(
                     MERCHANT_RULES_WIDGET_NAME,
                     False,
@@ -1651,11 +1635,6 @@ def InventoryCheckAndMaintenance() -> BehaviorTree:
     enabled_cleanup_failure = BT.Sequence(
         name="Inventory Check Failure Cleanup",
         children=[
-            _send_widget_state(
-                INVENTORY_PLUS_WIDGET_NAME,
-                True,
-                "inventory_check_inventoryplus_restore",
-            ),
             _send_widget_state(
                 MERCHANT_RULES_WIDGET_NAME,
                 False,
