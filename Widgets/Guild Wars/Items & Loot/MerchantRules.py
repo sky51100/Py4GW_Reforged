@@ -24627,6 +24627,47 @@ class MerchantRulesWidget:
         self._publish_gold_balance_result(result)
         return result
 
+    def _ensure_sale_gold_room(self, proceeds: int):
+        """Return (ready, balance_attempted); never send a sale exceeding the gold cap."""
+        if not (self.gold_balance_enabled and self.gold_balance_after_mr_trading):
+            return True, False
+        proceeds = max(0, int(proceeds))
+        carried = self._read_gold_amount("GetGoldOnCharacter")
+        if carried is None or proceeds > MAX_CHARACTER_GOLD:
+            self._debug_log("Sale blocked: gold balance unavailable or proceeds exceed character cap.")
+            return False, False
+        if carried + proceeds <= MAX_CHARACTER_GOLD:
+            return True, False
+        # A deposit, not a withdrawal, is needed. A high user target can leave no room.
+        if carried <= _normalize_gold_target(self.target_carried_gold):
+            self._debug_log("Sale blocked: configured carried-gold target leaves insufficient room.")
+            return False, False
+        yield from self._run_gold_balance_trigger("before sale: character gold cap")
+        after = self._read_gold_amount("GetGoldOnCharacter")
+        ready = after is not None and after + proceeds <= MAX_CHARACTER_GOLD
+        if not ready:
+            self._debug_log("Sale blocked: Xunlai balance did not free enough gold capacity.")
+        return ready, True
+
+    def _quote_sale_with_gold_room(self, item_id: int):
+        """Refresh a trader quote after a balance; retry at most once."""
+        for attempt in range(2):
+            quote = yield from Routines.Yield.Merchant._wait_for_quote(
+                GLOBAL_CACHE.Trading.Trader.RequestSellQuote,
+                item_id,
+                timeout_ms=350,
+                step_ms=10,
+            )
+            if quote <= 0:
+                return 0, False
+            ready, moved = yield from self._ensure_sale_gold_room(quote)
+            if not ready:
+                return 0, True
+            if not moved:
+                return quote, False
+        # A second balance invalidates this quote too. Fail safely rather than loop.
+        return 0, True
+
     def _queue_manual_gold_balance(self) -> bool:
         if self._get_action_block_reason("gold_balance"):
             return False
@@ -26264,12 +26305,10 @@ class MerchantRulesWidget:
                     )
                     break
 
-                quoted_value = yield from Routines.Yield.Merchant._wait_for_quote(  # pylint: disable=protected-access
-                    GLOBAL_CACHE.Trading.Trader.RequestSellQuote,
-                    sale.item_id,
-                    timeout_ms=350,
-                    step_ms=10,
-                )
+                quoted_value, gold_blocked = yield from self._quote_sale_with_gold_room(sale.item_id)
+                if gold_blocked:
+                    outcome.gold_blocked += remaining_batches
+                    break
                 if quoted_value <= 0:
                     outcome.quote_failures += 1
                     break
@@ -26372,12 +26411,10 @@ class MerchantRulesWidget:
                 )
                 continue
 
-            quoted_value = yield from Routines.Yield.Merchant._wait_for_quote(  # pylint: disable=protected-access
-                GLOBAL_CACHE.Trading.Trader.RequestSellQuote,
-                sale.item_id,
-                timeout_ms=350,
-                step_ms=10,
-            )
+            quoted_value, gold_blocked = yield from self._quote_sale_with_gold_room(sale.item_id)
+            if gold_blocked:
+                outcome.gold_blocked += 1
+                continue
             if quoted_value <= 0:
                 outcome.quote_failures += 1
                 continue
@@ -27820,6 +27857,30 @@ class MerchantRulesWidget:
             self._debug_log("Merchant sell phase skipped send because planned item ids were no longer in inventory.")
             return outcome
 
+        if self.gold_balance_enabled and self.gold_balance_after_mr_trading:
+            for item_id in sell_item_ids:
+                quantity = self._get_inventory_stack_quantities([item_id]).get(item_id, 0)
+                if quantity <= 0:
+                    outcome.depleted += 1
+                    continue
+                value = max(0, int(GLOBAL_CACHE.Item.Properties.GetValue(item_id)))
+                ready, _ = yield from self._ensure_sale_gold_room(quantity * value)
+                if not ready:
+                    outcome.gold_blocked += 1
+                    continue
+                # The balance yields to the game; revalidate before sending.
+                live_quantity = self._get_inventory_stack_quantities([item_id]).get(item_id, 0)
+                live_value = max(0, int(GLOBAL_CACHE.Item.Properties.GetValue(item_id))) if live_quantity else 0
+                if live_quantity != quantity or live_value != value:
+                    outcome.unavailable += 1
+                    continue
+                yield from Routines.Yield.Merchant.SellItems([item_id])
+                confirmed, pending = yield from self._wait_for_merchant_sell_confirmation({item_id: quantity})
+                outcome.completed += len(confirmed)
+                outcome.timeout_failures += len(pending)
+            self._debug_log(self._format_execution_phase_summary(outcome))
+            return outcome
+
         yield from Routines.Yield.Merchant.SellItems(sell_item_ids)
         confirmed_ids, pending_ids = yield from self._wait_for_merchant_sell_confirmation(pre_sell_quantities)
         outcome.completed = len(confirmed_ids)
@@ -28347,6 +28408,16 @@ class MerchantRulesWidget:
                 current_quantity = updated_quantity
 
             value = max(0, int(GLOBAL_CACHE.Item.Properties.GetValue(item_id)))
+            ready, _ = yield from self._ensure_sale_gold_room(int(current_quantity) * value)
+            if not ready:
+                outcome.gold_blocked += 1
+                continue
+            if (
+                int(GLOBAL_CACHE.Item.Properties.GetQuantity(item_id)) != int(current_quantity)
+                or int(GLOBAL_CACHE.Item.Properties.GetValue(item_id)) != value
+            ):
+                outcome.unavailable += 1
+                continue
             GLOBAL_CACHE.Trading.Merchant.SellItem(item_id, int(current_quantity) * value)
             yield from self._wait_for_action_queue_empty("MERCHANT", timeout_ms=MERCHANT_SELL_CONFIRM_TIMEOUT_MS, step_ms=50)
             confirmed_ids, pending_ids = yield from self._wait_for_merchant_sell_confirmation(
@@ -28604,13 +28675,14 @@ class MerchantRulesWidget:
             self.last_manual_vendor_summary = " ".join(summary for summary in phase_summaries if summary).strip()
             if completed_any:
                 self._mark_current_merchant_session_mr_owned()
-                if self.gold_balance_enabled and self.gold_balance_after_mr_trading:
-                    yield from self._run_gold_balance_trigger("after Merchant Rules trading")
-                    if self.last_gold_balance_summary:
-                        phase_summaries.append(self.last_gold_balance_summary)
-                        self.last_manual_vendor_summary = " ".join(
-                            summary for summary in phase_summaries if summary
-                        ).strip()
+            if phase_summaries and self.gold_balance_enabled and self.gold_balance_after_mr_trading:
+                yield from self._run_gold_balance_trigger("after Merchant Rules trading")
+                if self.last_gold_balance_summary:
+                    phase_summaries.append(self.last_gold_balance_summary)
+                    self.last_manual_vendor_summary = " ".join(
+                        summary for summary in phase_summaries if summary
+                    ).strip()
+            if completed_any:
                 self._mark_preview_dirty("Manual merchant automation finished. Preview again to refresh the plan.")
             elif self.last_manual_vendor_summary:
                 self.status_message = "Manual merchant automation finished."
@@ -28834,7 +28906,6 @@ class MerchantRulesWidget:
                 route_completed_successfully
                 and self.gold_balance_enabled
                 and self.gold_balance_after_mr_trading
-                and self.execution_currency_changing_work_completed
             ):
                 self.execution_running = True
                 yield from self._run_gold_balance_trigger("after Merchant Rules trading")
@@ -29098,7 +29169,12 @@ class MerchantRulesWidget:
                     self.status_message = "Could not open Xunlai for exact storage-aware execution."
                 else:
                     self.status_message = "Nothing to execute for the current rules and inventory state."
-                self._debug_log("Execution aborted: no actionable work in the current plan.")
+                self._debug_log("Execution ended: no actionable work in the current plan.")
+                if not storage_scan_failed and not blocked_xunlai_first_models:
+                    self.execution_completed_successfully = True
+                    if post_gold_balance and self.gold_balance_enabled and self.gold_balance_after_mr_trading:
+                        yield from self._run_gold_balance_trigger("after Merchant Rules trading")
+                        self.last_execution_summary = self.last_gold_balance_summary
                 return
 
             if plan.salvage_item_ids:
@@ -29169,6 +29245,12 @@ class MerchantRulesWidget:
                             else "Travel + Execute finished. Preview again to refresh the post-run state."
                         )
                         self.preview_ready = False
+                        self.execution_completed_successfully = True
+                        if post_gold_balance and self.gold_balance_enabled and self.gold_balance_after_mr_trading:
+                            yield from self._run_gold_balance_trigger("after Merchant Rules trading")
+                            self.last_execution_summary = " ".join(
+                                part for part in (self.last_execution_summary, self.last_gold_balance_summary) if part
+                            )
                         self._debug_log(self.last_execution_summary)
                         return
 
@@ -29599,7 +29681,6 @@ class MerchantRulesWidget:
                 post_gold_balance
                 and self.gold_balance_enabled
                 and self.gold_balance_after_mr_trading
-                and self.execution_currency_changing_work_completed
             ):
                 yield from self._run_gold_balance_trigger("after Merchant Rules trading")
                 if self.last_gold_balance_summary:
@@ -29649,6 +29730,11 @@ class MerchantRulesWidget:
                     if auto_triggered
                     else "Xunlai Deposits found nothing to move."
                 )
+                if not auto_triggered and self.gold_balance_enabled:
+                    yield from self._run_gold_balance_trigger("after Run Deposits Now")
+                    self.last_cleanup_summary = " ".join(
+                        part for part in (self.last_cleanup_summary, self.last_gold_balance_summary) if part
+                    )
                 self.status_message = self.last_cleanup_summary
                 return
 
@@ -29695,6 +29781,11 @@ class MerchantRulesWidget:
                     else "Xunlai Deposits found nothing to move."
                 )
 
+            if not auto_triggered and self.gold_balance_enabled:
+                yield from self._run_gold_balance_trigger("after Run Deposits Now")
+                self.last_cleanup_summary = " ".join(
+                    part for part in (self.last_cleanup_summary, self.last_gold_balance_summary) if part
+                )
             if cleanup_outcome.completed > 0:
                 self._mark_preview_dirty()
             self.status_message = self.last_cleanup_summary
@@ -32957,7 +33048,7 @@ class MerchantRulesWidget:
         if action == "cleanup":
             if busy:
                 return "Merchant Rules is already busy."
-            if not self._has_cleanup_sources():
+            if not self._has_cleanup_sources() and not self.gold_balance_enabled:
                 return "No Xunlai deposit targets or linked protection rules are configured."
             if not Map.IsMapReady():
                 return "Wait for the current map to finish loading."
