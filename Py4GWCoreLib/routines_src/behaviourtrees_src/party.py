@@ -59,15 +59,18 @@ def _write_multibox_flag(
         options.FollowPos.z = follow_z
     options.IsFlagged = flagged
 
+
 class _TemporaryFlagSnapshot(NamedTuple):
     flagged: bool
     flag_pos: tuple[float, float]
     follow_pos: tuple[float, float]
     follow_z: float
 
+
 def _flag_xy_matches(x: float, y: float, position: tuple[float, float]) -> bool:
     # Shared memory coordinates are single-precision floats.
     return abs(float(x) - position[0]) <= 1.0 and abs(float(y) - position[1]) <= 1.0
+
 
 class _TemporaryMultiboxFlags:
     """Scoped individual flags for living party accounts, including a dead leader's followers.
@@ -186,6 +189,7 @@ class _TemporaryMultiboxFlags:
                     )
             except Exception as exc:
                 self._warn(f"Unable to position a temporary follower flag: {exc}")
+
 
 def _apply_multibox_all_flag(x: float, y: float) -> None:
     leader_options = GLOBAL_CACHE.ShMem.GetHeroAIOptionsByPartyNumber(0)

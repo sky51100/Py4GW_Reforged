@@ -9,7 +9,6 @@ from ..enums_src.Model_enums import ModelID
 if TYPE_CHECKING:
     from ..BottingTree import BottingTree
 
-
 class _BottingTreeConfig:
     def __init__(self, parent: 'BottingTree'):
         self.parent = parent

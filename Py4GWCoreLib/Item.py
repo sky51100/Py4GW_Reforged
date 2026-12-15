@@ -691,23 +691,25 @@ class Item:
 
 SUMMONING_SICKNESS_EFFECT_ID = 2886
 
+# Legacy public symbols retained for backward compatibility.
+# Structural summon detection does not rely on these constants.
 KNOWN_SUMMONING_STONE_CREATURE_MODEL_IDS = frozenset({
-    513,         # Fire Imp
-    1726,        # Fire Imp variant
-    8028,        # Legionnaire
-    9055, 9076,  # Tengu Support Flare - Warrior
-    9056, 9077,  # Tengu Support Flare - Ranger
-    9058, 9079,  # Tengu Support Flare - Monk
-    9060, 9081,  # Tengu Support Flare - Mesmer
-    9062, 9083,  # Tengu Support Flare - Ritualist
-    9065, 9086,  # Tengu Support Flare - Assassin
-    9067, 9088,  # Tengu Support Flare - Elementalist
-    9069, 9090,  # Tengu Support Flare - Necromancer
-    9264,        # Imperial Guard Reinforcement Order / Canthan Guard
+    513,
+    1726,
+    8028,
+    9055, 9076,
+    9056, 9077,
+    9058, 9079,
+    9060, 9081,
+    9062, 9083,
+    9065, 9086,
+    9067, 9088,
+    9069, 9090,
+    9264,
 })
 
 KNOWN_SUMMONING_STONE_CREATURE_ENC_NAMES = frozenset({
-    "\\x8103\\x06FE",  # Imperial Guard Reinforcement Order / Canthan Guard
+    "\\x8103\\x06FE",
 })
 
 
@@ -763,7 +765,8 @@ def is_active_summoning_stone_ally(
     Spirit/Pet (4) or NPC/Minipet (6), while native pets, spirits and minions
     carry their own NPC flags.
 
-    owner_ids is retained for backward compatibility.
+    The owner_ids parameter is retained for backward compatibility.
+    Structural detection does not rely on owner IDs.
     """
     from .Agent import Agent
 

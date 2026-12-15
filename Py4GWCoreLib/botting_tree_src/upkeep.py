@@ -2,12 +2,10 @@ from typing import TYPE_CHECKING
 from typing import Callable
 from typing import Sequence
 from typing import Protocol
-
 from ..py4gwcorelib_src.BehaviorTree import BehaviorTree
 
 if TYPE_CHECKING:
     from ..BTBuildMgr import BTBuildMgr
-
 
 class _BottingTreeSummoningServiceHost(Protocol):
     _service_steps: list[tuple[str, Callable[[], object] | object]]
