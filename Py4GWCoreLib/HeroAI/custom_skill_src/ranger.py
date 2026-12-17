@@ -1033,10 +1033,7 @@ class RangerSkills:
         skill.SkillType = SkillType.Signet.value
         skill.TargetAllegiance = Skilltarget.Self.value
         skill.Nature = SkillNature.Condi_Cleanse.value
-        # Antidote Signet removes Poison, Disease and Blindness, plus one
-        # additional condition. A dedicated UniqueProperty check in combat.py
-        # therefore allows it to be used for any condition on the caster.
-        skill.Conditions.UniqueProperty = True
+        skill.Conditions.HasCondition = True
         skill_data[skill.SkillID] = skill
 
         skill = CustomSkill()

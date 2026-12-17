@@ -235,7 +235,6 @@ class _EVENTS:
             # The callback pauses the FSM before starting this coroutine.  A
             # wipe/combat abort must therefore resume it too, not just success.
             bot.config.FSM.resume()
-            yield
 
     def OnDeathCallback(self, callback: Callable[[], None]) -> None:
         self._config.events.on_death.set_callback(callback)
