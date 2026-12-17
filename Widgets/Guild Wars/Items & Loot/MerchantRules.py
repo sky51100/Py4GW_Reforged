@@ -16198,6 +16198,47 @@ class MerchantRulesWidget:
         self._publish_gold_balance_result(result)
         return result
 
+    def _ensure_sale_gold_room(
+        self, proceeds: int, allow_balance: bool, window_ready: Callable[[], bool]
+    ) -> Generator[None, None, tuple[bool, bool]]:
+        """Return (sale ready, deposit attempted); use verified live gold readback."""
+        if not (self.gold_balance_enabled and self.gold_balance_after_mr_trading):
+            return True, False
+        proceeds = int(proceeds)
+        carried = self._read_gold_amount("GetGoldOnCharacter")
+        if carried is None or not 0 <= proceeds <= MAX_CHARACTER_GOLD:
+            self._debug_log("Sale blocked: invalid proceeds or carried-gold read.")
+            return False, False
+        if carried + proceeds <= MAX_CHARACTER_GOLD:
+            return True, False
+        if not allow_balance or carried <= _normalize_gold_target(self.target_carried_gold):
+            self._debug_log("Sale blocked: insufficient room at the configured gold target.")
+            return False, False
+
+        result = yield from self._run_gold_balance_trigger("before sale: character gold cap")
+        after = self._read_gold_amount("GetGoldOnCharacter")
+        ready = bool(
+            result.status in (GOLD_BALANCE_STATUS_EXACT, GOLD_BALANCE_STATUS_PARTIAL)
+            and result.carried_after < result.carried_before
+            and result.moved > 0
+            and after is not None
+            and after + proceeds <= MAX_CHARACTER_GOLD
+            and window_ready()
+        )
+        if not ready:
+            self._debug_log("Sale blocked: deposit did not verify enough room or merchant window closed.")
+        return ready, True
+
+    def _prepare_merchant_sale_gold(
+        self, proceeds: int, allow_balance: bool
+    ) -> Generator[None, None, tuple[bool, bool]]:
+        return (yield from self._ensure_sale_gold_room(proceeds, allow_balance, MerchantWindow.IsOpen))
+
+    def _prepare_trader_sale_gold(
+        self, proceeds: int, allow_balance: bool
+    ) -> Generator[None, None, tuple[bool, bool]]:
+        return (yield from self._ensure_sale_gold_room(proceeds, allow_balance, TraderWindow.IsOpen))
+
     def _queue_manual_gold_balance(self) -> bool:
         if self._get_action_block_reason("gold_balance"):
             return False
@@ -16892,6 +16933,8 @@ class MerchantRulesWidget:
             get_wait=lambda: Routines.Yield.wait,
             get_abort=lambda: self._report_sale_identity_abort,
             get_debug=lambda: self._debug_log,
+            prepare_gold=(self._prepare_trader_sale_gold
+                          if self.gold_balance_enabled and self.gold_balance_after_mr_trading else None),
         )
 
     def _trader_sale_evidence_reads(self) -> _trader_sales.EvidenceReads:
@@ -17664,6 +17707,9 @@ class MerchantRulesWidget:
                 get_sell_items=lambda: Routines.Yield.Merchant.SellItems,
                 get_confirmation=lambda: self._wait_for_merchant_sell_confirmation,
                 get_debug=lambda: self._debug_log,
+                get_value=lambda: GLOBAL_CACHE.Item.Properties.GetValue,
+                prepare_gold=(self._prepare_merchant_sale_gold
+                              if self.gold_balance_enabled and self.gold_balance_after_mr_trading else None),
                 warn_pending=lambda pending_ids: ConsoleLog(
                     MODULE_NAME,
                     f"Merchant sell verification timed out for {len(pending_ids)} item(s) after SellItems.",
@@ -18065,6 +18111,8 @@ class MerchantRulesWidget:
                 get_wait=lambda: Routines.Yield.wait,
                 get_debug=lambda: self._debug_log,
                 read_timeout_ms=lambda: MERCHANT_SELL_CONFIRM_TIMEOUT_MS,
+                prepare_gold=(self._prepare_merchant_sale_gold
+                              if self.gold_balance_enabled and self.gold_balance_after_mr_trading else None),
             ),
         )
 

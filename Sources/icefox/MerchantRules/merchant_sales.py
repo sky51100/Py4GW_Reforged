@@ -23,6 +23,8 @@ class MerchantSaleCounts(Protocol):
     completed: int
     timeout_failures: int
     depleted: int
+    unavailable: int
+    gold_blocked: int
 
 
 class ManualSaleView(Protocol):
@@ -63,6 +65,8 @@ class PlannedSaleIO:
     get_confirmation: _Get[Callable[[dict[int, int]], _Steps[_Confirmation]]]
     get_debug: _Get[Callable[[str], None]]
     warn_pending: Callable[[set[int]], None]
+    get_value: _Get[Callable[[int], int]] | None = None
+    prepare_gold: Callable[[int, bool], _Steps[tuple[bool, bool]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,7 @@ class OpenSaleIO:
     get_wait: _Get[Callable[[int], _Steps[None]]]
     get_debug: _Get[Callable[[str], None]]
     read_timeout_ms: _Get[int]
+    prepare_gold: Callable[[int, bool], _Steps[tuple[bool, bool]]] | None = None
 
 
 def execute_planned_merchant_sales(
@@ -90,6 +95,35 @@ def execute_planned_merchant_sales(
         counts.depleted += missing_item_count
     if not sell_item_ids:
         io.get_debug()("Merchant sell phase skipped send because planned item ids were no longer in inventory.")
+        return
+
+    if io.prepare_gold is not None:
+        if io.get_value is None:
+            raise ValueError("Gold-protected sales require a live value reader.")
+        # Sell one stack at a time so each check sees the previous transaction.
+        for item_id in sell_item_ids:
+            quantity = io.get_stack_quantities()([item_id]).get(item_id, 0)
+            if quantity <= 0:
+                counts.depleted += 1
+                continue
+            value = int(io.get_value()(item_id))
+            ready, _ = yield from io.prepare_gold(quantity * value, True)
+            if not ready:
+                counts.gold_blocked += 1
+                continue
+            live_quantity = io.get_stack_quantities()([item_id]).get(item_id, 0)
+            if live_quantity != quantity or int(io.get_value()(item_id)) != value:
+                counts.unavailable += 1
+                continue
+            yield from io.get_sell_items()([item_id])
+            confirmed, pending = yield from io.get_confirmation()({item_id: quantity})
+            counts.completed += len(confirmed)
+            counts.timeout_failures += len(pending)
+            if pending or item_id not in confirmed:
+                if pending:
+                    io.warn_pending(pending)
+                # Do not keep selling with an unconfirmed transaction outstanding.
+                return
         return
 
     yield from io.get_sell_items()(sell_item_ids)
@@ -153,6 +187,17 @@ def execute_open_merchant_sales(
             current_quantity = updated_quantity
 
         value = max(0, int(io.get_value()(item_id)))
+        if io.prepare_gold is not None:
+            ready, _ = yield from io.prepare_gold(int(current_quantity) * value, True)
+            if not ready:
+                counts.gold_blocked += 1
+                continue
+            if (
+                int(io.get_quantity()(item_id)) != int(current_quantity)
+                or int(io.get_value()(item_id)) != value
+            ):
+                counts.unavailable += 1
+                continue
         io.get_sell()(item_id, int(current_quantity) * value)
         yield from io.get_drain()("MERCHANT", timeout_ms=io.read_timeout_ms(), step_ms=50)
         confirmed_ids, pending_ids = yield from io.get_confirmation()(
@@ -164,6 +209,8 @@ def execute_open_merchant_sales(
             counts.completed += 1
         else:
             counts.timeout_failures += 1
+            if io.prepare_gold is not None:
+                return
         yield from io.get_wait()(40)
 
 

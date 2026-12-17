@@ -32,6 +32,7 @@ class SaleCounters(Protocol):
     unavailable: int
     quote_failures: int
     timeout_failures: int
+    gold_blocked: int
 
 
 class _ReadItem(Protocol):
@@ -74,6 +75,7 @@ class LoopOps[V]:
     get_wait: Get[Wait]
     get_abort: Get[Callable[[str, int, int, str], None]]
     get_debug: Get[Callable[[str], None]]
+    prepare_gold: Callable[[int, bool], Steps[tuple[bool, bool]]] | None = None
 
 
 def reacquire_item(item_id: int, *, reads: EvidenceReads, safe_int: Get[SafeInt]) -> Checked:
@@ -221,6 +223,24 @@ def confirm_quantity(
         elapsed_ms += wait_ms
 
 
+def _quote_with_gold_room[V](ops: LoopOps[V], item_id: int) -> Steps[tuple[int, bool]]:
+    """After a deposit, refresh the quote once; do not loop through deposits."""
+    for attempt in range(2):
+        quote = yield from ops.get_quote_waiter()(
+            ops.get_request_sell_quote(), item_id, timeout_ms=350, step_ms=10,
+        )
+        if quote <= 0:
+            return 0, False
+        if ops.prepare_gold is None:
+            return quote, False
+        ready, moved = yield from ops.prepare_gold(quote, attempt == 0)
+        if not ready:
+            return 0, True
+        if not moved:
+            return quote, False
+    return 0, True
+
+
 def execute_material_sales(
     sales: list[PlannedMaterialSale], *, phase_label: str, counts: SaleCounters, ops: LoopOps[MaterialCheck]
 ) -> Steps[None]:
@@ -243,12 +263,10 @@ def execute_material_sales(
                 )
                 break
 
-            quoted_value = yield from ops.get_quote_waiter()(
-                ops.get_request_sell_quote(),
-                sale.item_id,
-                timeout_ms=350,
-                step_ms=10,
-            )
+            quoted_value, gold_blocked = yield from _quote_with_gold_room(ops, sale.item_id)
+            if gold_blocked:
+                counts.gold_blocked += remaining_batches
+                break
             if quoted_value <= 0:
                 counts.quote_failures += 1
                 break
@@ -287,6 +305,8 @@ def execute_material_sales(
                     sale.model_id,
                     completion_reason,
                 )
+                if ops.prepare_gold is not None:
+                    return
                 break
             if not completed:
                 counts.timeout_failures += 1
@@ -294,6 +314,8 @@ def execute_material_sales(
                     f"{phase_label} completion check failed: item_id={sale.item_id} "
                     f"expected_quantity={expected_quantity} reason={completion_reason}."
                 )
+                if ops.prepare_gold is not None:
+                    return
                 break
             counts.completed += 1
             yield from ops.get_wait()(40)
@@ -314,12 +336,10 @@ def execute_rune_sales(
             )
             continue
 
-        quoted_value = yield from ops.get_quote_waiter()(
-            ops.get_request_sell_quote(),
-            sale.item_id,
-            timeout_ms=350,
-            step_ms=10,
-        )
+        quoted_value, gold_blocked = yield from _quote_with_gold_room(ops, sale.item_id)
+        if gold_blocked:
+            counts.gold_blocked += 1
+            continue
         if quoted_value <= 0:
             counts.quote_failures += 1
             continue
@@ -355,6 +375,8 @@ def execute_rune_sales(
                 sale.model_id,
                 completion_reason,
             )
+            if ops.prepare_gold is not None:
+                return
             continue
         if not completed:
             counts.timeout_failures += 1
@@ -362,6 +384,8 @@ def execute_rune_sales(
                 f"{phase_label} completion check failed: item_id={sale.item_id} "
                 f"expected_quantity={expected_quantity} reason={completion_reason}."
             )
+            if ops.prepare_gold is not None:
+                return
             continue
         counts.completed += 1
         yield from ops.get_wait()(40)
