@@ -18521,7 +18521,6 @@ class MerchantRulesWidget:
                 route_completed_successfully
                 and self.gold_balance_enabled
                 and self.gold_balance_after_mr_trading
-                and self.execution_currency_changing_work_completed
             ):
                 self.execution_running = True
                 yield from self._run_gold_balance_trigger("after Merchant Rules trading")
@@ -18604,7 +18603,6 @@ class MerchantRulesWidget:
                 post_gold_balance
                 and self.gold_balance_enabled
                 and self.gold_balance_after_mr_trading
-                and self.execution_currency_changing_work_completed
             ):
                 yield from self._run_gold_balance_trigger("after Merchant Rules trading")
                 if self.last_gold_balance_summary:
@@ -19013,10 +19011,14 @@ class MerchantRulesWidget:
                     completion_status = "Could not open Xunlai for exact storage-aware execution."
                 else:
                     completion_status = "Nothing to execute for the current rules and inventory state."
-                if self.execution_currency_changing_work_completed and early_kit_completion_is_safe():
+                if early_kit_completion_is_safe() and (self.execution_currency_changing_work_completed or (self.gold_balance_enabled and self.gold_balance_after_mr_trading)):
                     yield from finalize_successful_execution()
                 self.status_message = completion_status
-                self._debug_log("Execution aborted: no actionable work in the current plan.")
+                if phase_summaries:
+                    self.last_execution_summary = " ".join(
+                        summary for summary in phase_summaries if summary
+                    ).strip()
+                self._debug_log("Execution ended: no actionable work in the current plan.")
                 return
 
             if plan.salvage_item_ids:
@@ -19059,7 +19061,7 @@ class MerchantRulesWidget:
                     refresh_execution_plan("Execution post-salvage plan")
                     if not plan.has_actions:
                         finish_early_kit_dependency_window()
-                        if self.execution_currency_changing_work_completed and early_kit_completion_is_safe():
+                        if early_kit_completion_is_safe() and (self.execution_currency_changing_work_completed or (self.gold_balance_enabled and self.gold_balance_after_mr_trading)):
                             yield from finalize_successful_execution()
                         if local_only:
                             phase_summaries.insert(
@@ -19534,6 +19536,14 @@ class MerchantRulesWidget:
                     if auto_triggered
                     else "Xunlai Deposits found nothing to move."
                 )
+                if not auto_triggered and self.gold_balance_enabled:
+                    yield from self._run_gold_balance_trigger("after Run Deposits Now")
+                    self.last_cleanup_summary = " ".join(
+                        part for part in (
+                            self.last_cleanup_summary,
+                            self.last_gold_balance_summary
+                        ) if part
+                    )
                 self.status_message = self.last_cleanup_summary
                 return
 
@@ -19580,6 +19590,19 @@ class MerchantRulesWidget:
                     else "Xunlai Deposits found nothing to move."
                 )
 
+            if (
+                not auto_triggered
+                and self.gold_balance_enabled
+                and storage_ready
+                and not cleanup_outcome.timeout_failures
+            ):
+                yield from self._run_gold_balance_trigger("after Run Deposits Now")
+                self.last_cleanup_summary = " ".join(
+                    part for part in (
+                        self.last_cleanup_summary,
+                        self.last_gold_balance_summary
+                    ) if part
+                )
             if cleanup_outcome.completed > 0:
                 self._mark_preview_dirty()
             self.status_message = self.last_cleanup_summary
@@ -21921,7 +21944,7 @@ class MerchantRulesWidget:
         if action == "cleanup":
             if busy:
                 return "Merchant Rules is already busy."
-            if not self._has_cleanup_sources():
+            if not self._has_cleanup_sources() and not self.gold_balance_enabled:
                 return "No Xunlai deposit targets or linked protection rules are configured."
             lifecycle_reason = self._merchant_rules_lifecycle_block_reason(require_service=True)
             if lifecycle_reason:
