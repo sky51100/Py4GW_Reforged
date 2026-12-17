@@ -3328,12 +3328,23 @@ FARMS: tuple[FarmDefinition, ...] = (
         flow='route_loop',
         outpost_map_id=440,
         farm_map_id=439,
+
+        # Route-loop uses the explicit setup/reset actions below. Keep the
+        # known outpost exit here as documentation / compatibility metadata.
         exit_point=(1946.0, -1747.0),
         outpost_path=(
             (-411.51, -5821.02),
             (1294.60, -2071.13),
         ),
 
+        # FARM ROUTE 2
+        #
+        # This is the repeated farming route after the one-time Route 1 setup.
+        # When it finishes, reset_actions sends the party:
+        #
+        #   439 -> 443 -> 439
+        #
+        # then this Farm Path starts again.
         farm_path=(
             (13853.0, 14251.0),
             (15145.0, 5674.0),
@@ -3347,7 +3358,17 @@ FARMS: tuple[FarmDefinition, ...] = (
         ),
         clear_radius='Earshot',
 
-
+        # FIRST RUN ONLY
+        #
+        # Mouth of Torment (440)
+        #   -> The Ruptured Heart (439)
+        #   -> FARM ROUTE 1
+        #   -> portal at (21113, 18139) to map 443
+        #   -> return portal at (-25835, -6533) to map 439
+        #
+        # The final Route 1 coordinate is the portal itself, so it is handled
+        # by the explicit 'exit' action rather than duplicated as an aggro
+        # waypoint.
         setup_actions=(
             ('move', 440, (-411.51, -5821.02), 0, 0),
             ('move', 440, (1294.60, -2071.13), 0, 0),
@@ -3375,6 +3396,11 @@ FARMS: tuple[FarmDefinition, ...] = (
             ('exit', 443, (-25835.0, -6533.0), 439, 0),
         ),
 
+        # BETWEEN EVERY ROUTE 2 RUN
+        #
+        # 439 -> portal -> 443 -> return portal -> 439 -> Route 2 again.
+        # No /resign is used for Sandblasted reset; the generic NicoBase
+        # Sandblasted route-loop protection keeps reset_fallback disabled.
         reset_actions=(
             ('exit', 439, (21113.0, 18139.0), 443, 0),
             ('exit', 443, (-25835.0, -6533.0), 439, 0),
@@ -4543,7 +4569,7 @@ FARMS: tuple[FarmDefinition, ...] = (
         flow='direct',
         outpost_map_id=14,
         farm_map_id=54,
-        exit_point=(-5136, 27966),
+        exit_point=(-5136,27966),
         farm_path=(
             (-2252.0, -4813.0),
             (-6.0, -2627.0),

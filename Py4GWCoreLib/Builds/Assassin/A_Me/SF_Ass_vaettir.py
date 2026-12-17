@@ -34,18 +34,18 @@ class SF_Ass_vaettir(BuildMgr):
         )
         if match_only:
             return
-        
+
 
         self.wastrels_demise_slot = GLOBAL_CACHE.SkillBar.GetSlotBySkillID(GLOBAL_CACHE.Skill.GetID("Wastrels_Demise"))
         self.arcane_echo_slot = GLOBAL_CACHE.SkillBar.GetSlotBySkillID(GLOBAL_CACHE.Skill.GetID("Arcane_Echo"))
-        
+
         self.shadow_form = GLOBAL_CACHE.Skill.GetID("Shadow_Form")
         self.deadly_paradox = GLOBAL_CACHE.Skill.GetID("Deadly_Paradox")
         self.shroud_of_distress = GLOBAL_CACHE.Skill.GetID("Shroud_of_Distress")
         self.channeling = GLOBAL_CACHE.Skill.GetID("Channeling")
         self.way_of_perfection = GLOBAL_CACHE.Skill.GetID("Way_of_Perfection")
         self.heart_of_shadow = GLOBAL_CACHE.Skill.GetID("Heart_of_Shadow")
-                     
+
         self.in_killing_routine = False
         self.routine_finished = False
 
@@ -55,15 +55,15 @@ class SF_Ass_vaettir(BuildMgr):
         self._echo_pending_copy = False
         self._echo_pending_since = 0
         self._last_wastrels_slot = self.arcane_echo_slot
-        
+
     def SetKillingRoutine(self, in_killing_routine: bool):
         if not in_killing_routine:
             self._echo_pending_copy = False
         self.in_killing_routine = in_killing_routine
-        
+
     def SetRoutineFinished(self, routine_finished: bool):
         self.routine_finished = routine_finished
-   
+
     def SetStuckSignal(self, stuck_counter: int):
         #self.stuck_counter = stuck_counter
         self.stuck_signal = stuck_counter > 0
@@ -81,7 +81,7 @@ class SF_Ass_vaettir(BuildMgr):
         return result
 
 
-        
+
     def DefensiveActions(self):
         player_agent_id = Player.GetAgentID()
         has_deadly_paradox = Routines.Checks.Effects.HasBuff(player_agent_id, self.deadly_paradox)
@@ -93,7 +93,7 @@ class SF_Ass_vaettir(BuildMgr):
                 ConsoleLog(self.build_name, "Casting Shadow Form.", PySystem.Console.MessageType.Info, log=False)
             if (yield from self._CastSkillID(self.shroud_of_distress, log=False, aftercast_delay=1750)):
                 ConsoleLog(self.build_name, "Casting Shroud of Distress.", PySystem.Console.MessageType.Info, log=False)
-                
+
     def UpkeepShroudOfDistress(self, min_remaining_buff_duration: int = 3000):
         player_agent_id = Player.GetAgentID()
         has_shroud_of_distress = Routines.Checks.Effects.HasBuff(player_agent_id, self.shroud_of_distress) and GLOBAL_CACHE.Effects.GetEffectTimeRemaining(player_agent_id, self.shroud_of_distress) > min_remaining_buff_duration
@@ -107,7 +107,7 @@ class SF_Ass_vaettir(BuildMgr):
             ConsoleLog(self.build_name, "Casting Shroud of Distress.", PySystem.Console.MessageType.Info, log=False)
             # ** Cast Shroud of Distress **
             yield from self._CastSkillID(self.shroud_of_distress, log =False, aftercast_delay=1750)
-                
+
     def vector_angle(self, a: Tuple[float, float], b: Tuple[float, float]) -> float:
         """Returns the cosine similarity (dot product / magnitudes). 1 = same direction, -1 = opposite."""
         dot = a[0]*b[0] + a[1]*b[1]
@@ -117,23 +117,23 @@ class SF_Ass_vaettir(BuildMgr):
             return 1  # safest fallback
         dot = a[0]*b[0] + a[1]*b[1]
         return dot / (mag_a * mag_b)
-            
+
     def CastHeartOfShadow(self):
         center_point1 = (10980, -21532)
         center_point2 = (11461, -17282)
         player_pos = Player.GetXY()
-        
+
         distance_to_center1 = Utils.Distance(player_pos, center_point1)
         distance_to_center2 = Utils.Distance(player_pos, center_point2)
         goal = center_point1 if distance_to_center1 < distance_to_center2 else center_point2
         #Compute direction to goal
         to_goal = (goal[0] - player_pos[0], goal[1] - player_pos[1])
-        
+
         best_enemy = 0
-        most_opposite_score = 1 
-        
+        most_opposite_score = 1
+
         enemy_array = Routines.Agents.GetFilteredEnemyArray(player_pos[0], player_pos[1], Range.Spellcast.value)
-        
+
         for enemy in enemy_array:
             if Agent.IsDead(enemy):
                 continue
@@ -144,16 +144,16 @@ class SF_Ass_vaettir(BuildMgr):
                 most_opposite_score = angle_score
                 best_enemy = enemy
         if best_enemy:
-            yield from Routines.Yield.Agents.ChangeTarget(best_enemy)    
+            yield from Routines.Yield.Agents.ChangeTarget(best_enemy)
         else:
             yield from Routines.Yield.Agents.TargetNearestEnemy(Range.Earshot.value)
-        
+
         ConsoleLog(self.build_name, f"Forced HoS", PySystem.Console.MessageType.Info, log=False)
         if (yield from self._CastSkillID(self.heart_of_shadow, log=False, aftercast_delay=350)):
             self.stuck_signal = False
-        
-            
-            
+
+
+
     def ProcessSkillCasting(self):
         def GetWastrelsTarget():
             player_pos = Player.GetXY()
@@ -161,10 +161,10 @@ class SF_Ass_vaettir(BuildMgr):
             for enemy in enemy_array:
                 if Agent.IsDead(enemy):
                     continue
-                
+
                 if Agent.IsHexed(enemy):
                     continue
-                
+
                 if not Agent.IsEnchanted(enemy):
                     continue
                 return enemy
@@ -174,7 +174,7 @@ class SF_Ass_vaettir(BuildMgr):
             return
 
         min_remaining_buff_duration = 3000
-        
+
         if not Map.GetMapID() == Map.GetMapIDByName("Jaga Moraine"):
             from Py4GWCoreLib import AgentArray
             from Py4GWCoreLib.enums import AgentModelID
@@ -183,15 +183,15 @@ class SF_Ass_vaettir(BuildMgr):
             agent_array = AgentArray.Filter.ByDistance(agent_array, Player.GetXY(), Range.Spellcast.value)
             if len(agent_array) > 0:
                     yield from self.DefensiveActions()
-                    
+
             if Routines.Checks.Agents.InDanger(Range.Earshot):
                 yield from self.DefensiveActions()
-                
+
             if Routines.Checks.Agents.InDanger(2000):
                 yield from self.UpkeepShroudOfDistress(min_remaining_buff_duration)
-                
+
             yield from Routines.Yield.wait(1000)
-            
+
             return
 
         if Agent.IsDead(Player.GetAgentID()):
@@ -210,7 +210,7 @@ class SF_Ass_vaettir(BuildMgr):
         has_shadow_form = Routines.Checks.Effects.HasBuff(player_agent_id, self.shadow_form)
         shadow_form_buff_time_remaining = GLOBAL_CACHE.Effects.GetEffectTimeRemaining(player_agent_id, self.shadow_form) if has_shadow_form else 0
         has_shadow_form = has_shadow_form and shadow_form_buff_time_remaining > 1500
-        
+
 
         # Preserve the original defensive priority. Do not erase the shared ACTION
         # queue on every upkeep: the bot and this rotation must not cancel each other.
@@ -281,8 +281,8 @@ class SF_Ass_vaettir(BuildMgr):
                     yield from Routines.Yield.Agents.ChangeTarget(best_enemy)
                 else:
                     yield from Routines.Yield.Agents.TargetNearestEnemy(Range.Earshot.value)
-                
-                
+
+
                 if (yield from self._CastSkillID(self.heart_of_shadow, log=False, aftercast_delay=350)):
                     ConsoleLog(self.build_name, f"Hos life = {health} stuck counter: {self.GetStuckSignal()}", PySystem.Console.MessageType.Info, log=False)
                     self.stuck_signal = False

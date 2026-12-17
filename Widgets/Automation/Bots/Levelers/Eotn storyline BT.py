@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Sequence
+from typing import SupportsFloat, SupportsIndex, TypedDict, cast
 
 import PySkillbar
 import PySystem
@@ -41,7 +42,7 @@ MODULE_NAME = "EotN Storyline BT"
 ICON_PATH = os.path.join(
     PySystem.Console.get_projects_path(),
     "Assets",
-    "Textures", 
+    "Textures",
     "Module_Icons",
     "eotn.png"
 )
@@ -700,11 +701,11 @@ def _collect_eotn_loot_diag(model_id: int) -> tuple[tuple[object, ...], str]:
     looting_active = None
     if botting_tree is not None:
         try:
-            looting_enabled = bool(botting_tree.IsLootingEnabled())
+            looting_enabled = bool(botting_tree.looting_enabled)
         except Exception:
             pass
         try:
-            looting_active = bool(botting_tree.IsLootingActive())
+            looting_active = bool(botting_tree.GetBlackboardValue("LOOTING_ACTIVE", False))
         except Exception:
             pass
 
@@ -1167,8 +1168,16 @@ Painful_Bond_ID = Skill.GetID("Painful_Bond")
 
 PRE_XANDRA_BUILD_BLACKBOARD_KEY = "eotn_pre_xandra_player_build"
 
+class _PreXandraBuildSnapshot(TypedDict):
+    template: str
+    primary_id: int
+    secondary_id: int
+    attributes: dict[int, int]
+    skills: tuple[int, ...]
+
+
 # Conservé hors du blackboard pour survivre à un restart du Planner.
-_pre_xandra_player_build_snapshot: dict[str, object] | None = None
+_pre_xandra_player_build_snapshot: _PreXandraBuildSnapshot | None = None
 
 
 def SavePreXandraPlayerBuild(log: bool = True) -> BehaviorTree:
@@ -1215,7 +1224,7 @@ def SavePreXandraPlayerBuild(log: bool = True) -> BehaviorTree:
             )
             return BehaviorTree.NodeState.FAILURE
 
-        snapshot = {
+        snapshot: _PreXandraBuildSnapshot = {
             "template": str(template),
             "primary_id": primary_id,
             "secondary_id": secondary_id,
@@ -1255,14 +1264,14 @@ def RestorePreXandraPlayerBuild(log: bool = True) -> BehaviorTree:
     """Restore profession and skillbar captured before the Xandra setup."""
 
     def _build(node: BehaviorTree.Node) -> BehaviorTree:
-        snapshot = node.blackboard.get(PRE_XANDRA_BUILD_BLACKBOARD_KEY)
+        raw_snapshot = node.blackboard.get(PRE_XANDRA_BUILD_BLACKBOARD_KEY)
 
         # Le blackboard est vidé lors d'un Planner restart.
         # On retombe donc sur la copie persistante.
-        if not isinstance(snapshot, dict):
-            snapshot = _pre_xandra_player_build_snapshot
+        if not isinstance(raw_snapshot, dict):
+            raw_snapshot = _pre_xandra_player_build_snapshot
 
-        if not isinstance(snapshot, dict):
+        if not isinstance(raw_snapshot, dict):
             ConsoleLog(
                 MODULE_NAME,
                 "Pre-Xandra build snapshot is missing.",
@@ -1270,6 +1279,8 @@ def RestorePreXandraPlayerBuild(log: bool = True) -> BehaviorTree:
             )
             return BT.Failer(name="Pre-Xandra Build Snapshot Missing")
 
+        # SavePreXandraPlayerBuild is the sole writer of this snapshot.
+        snapshot = cast(_PreXandraBuildSnapshot, raw_snapshot)
         template = str(snapshot.get("template", "") or "")
         primary_id = int(snapshot.get("primary_id", 0) or 0)
         secondary_id = int(snapshot.get("secondary_id", 0) or 0)
@@ -2004,7 +2015,7 @@ def _equip_norn_tournament_build(log: bool = True) -> BehaviorTree:
         player_id = int(Player.GetAgentID() or 0)
         primary_id, current_secondary_id = Agent.GetProfessionIDs(player_id)
         primary_id = int(primary_id or 0)
-        skill_names = list(NORN_TOURNAMENT_SKILLS)
+        skill_names: list[str] = list(NORN_TOURNAMENT_SKILLS)
 
         optional_elite_id = int(
             GLOBAL_CACHE.Skill.GetID(NORN_TOURNAMENT_OPTIONAL_ELITE_SKILL)
@@ -2287,7 +2298,7 @@ def CompleteOptionalXandraTournament(
                 name="Run Xandra Tournament With Kaineng",
                 children=[
                     _is_kaineng_center_unlocked(log=log),
-                    
+
                 ],
             ),
             BT.Sequence(
@@ -2673,7 +2684,7 @@ def _steps_LabSpace() -> list[PlannerStep]:
         ('LabSpace - Unlock Rata Sum 7', lambda: BT.MoveAndExitMap(Vec2f(16411,14405), target_map_id=640)),
         ('LabSpace - 1', lambda: BT.MoveAndDialog(Vec2f(16024.0, 18468.0), 8596484)),
 
-            
+
         ('LabSpace - 2', lambda: BT.MoveAndExitMap(Vec2f(16376,13436), target_map_name="Magus Stones")),
         ('LabSpace - 3', lambda: BT.MoveAndDialog(Vec2f(10228.0, 11488.0), 8596484)),
         *_planner_vanquish_point_steps('LabSpace - 4', [(8329.03, 9954.58), (7258.69, 10987.36), (4812.16, 11197.93), (2778.98, 13297.53), (499.76, 14253.58), (-4305.25, 13044.76), (-11493.07, 16584.55), (-17671.37, 14695.37)]),
@@ -3284,11 +3295,15 @@ def _heart_xandra_skill_ready(slot: int) -> bool:
         if callable(recharge):
             recharge = recharge()
         try:
-            recharge = float(recharge or 0.0)
+            # Native skill data exposes recharge as a value or a getter.
+            # Keep the existing conversion and fallback at this API boundary.
+            recharge_ms = float(
+                cast(SupportsFloat | SupportsIndex | str | bytes | bytearray, recharge or 0.0)
+            )
         except (TypeError, ValueError):
-            recharge = 0.0
+            recharge_ms = 0.0
 
-        return bool(skill_id > 0 and recharge <= 0.0)
+        return bool(skill_id > 0 and recharge_ms <= 0.0)
     except Exception:
         return False
 
@@ -3564,7 +3579,7 @@ def _steps_DestructionsDepth() -> list[PlannerStep]:
         ('DestructionsDepth - 23 Move and interact with golem 3', lambda: BT.MoveAndDialog(Vec2f(-369.00, 3750.00),0x88)),
         *_planner_vanquish_point_steps('DestructionsDepth - 24 Vanquish Route', [(-1781,3491),(-1056,4167),(1150,4138),(2034,3173),(934,1862),(1386,656),(-664,370),]),
         ('DestructionsDepth - 25 Wait for Map Change', lambda: BT.WaitForMapToChange(map_id=652)),
-        
+
 
 
     ]
@@ -3787,7 +3802,7 @@ def ToKamadanForOlias(log: bool = True) -> BehaviorTree:
                 (742.42, -4167.73),
                 (1352.94, -3694.75)], clear_area_radius=Range.Earshot.value),
             BT.Wait(5000),
-            BT.VanquishNode([    
+            BT.VanquishNode([
                 (1786, -1448)], clear_area_radius=Range.Earshot.value),
             BT.Wait(5000),
             BT.VanquishNode([
@@ -3795,7 +3810,7 @@ def ToKamadanForOlias(log: bool = True) -> BehaviorTree:
                 (3355.63, -2151.82),
                 (4347, -1682),], clear_area_radius=Range.Earshot.value),
             BT.Wait(5000),
-            BT.VanquishNode([    
+            BT.VanquishNode([
                 (279, 811)
             ], pause_on_combat=True, log=log, clear_area_radius=Range.Earshot.value),
             BT.WaitForMapLoad(map_id=290, timeout_ms=60000),
