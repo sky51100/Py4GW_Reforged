@@ -1979,16 +1979,10 @@ def UsePcon(index: int, message: SharedMessageStruct):
 def UseSummoningStone(index: int, message: SharedMessageStruct):
     GLOBAL_CACHE.ShMem.MarkMessageAsRunning(message.ReceiverEmail, index)
 
-    # Bogroot's escort NPC Tekks satisfies the generic summon detector but is
-    # not created by a summoning stone. Apply the same exception as the watcher
-    # on the RECEIVING account; otherwise every requested use is silently skipped.
-    # Other dungeons retain the original, unfiltered detection.
+    # Generic summoning stone detection.
     bogroot_map = int(Map.GetMapID() or 0) in (615, 616)
-    excluded_names = ("Tekks",) if bogroot_map else ()
     sickness = has_summoning_sickness(Player.GetAgentID())
-    summon_alive = has_active_party_summon(
-        GLOBAL_CACHE.Party.GetOthers(), excluded_npc_names=excluded_names,
-    )
+    summon_alive = has_active_party_summon(GLOBAL_CACHE.Party.GetOthers())
     if sickness or summon_alive:
         if bogroot_map and sickness and not summon_alive:
             ConsoleLog(MODULE_NAME, "[Summon] Stone unavailable: Summoning Sickness.", Console.MessageType.Warning, True)
