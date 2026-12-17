@@ -233,7 +233,11 @@ class BottingTreeTicksMixin:
             # looting, and party recovery. The Move watchdog cannot observe a
             # pause on a frame when it is not ticked. Keep a generation marker
             # so that the next Move tick drops its pre-pause timestamps.
-            bb["MOVE_WATCHDOG_PAUSE_EPOCH"] = int(bb.get("MOVE_WATCHDOG_PAUSE_EPOCH", 0) or 0) + 1
+            if not bb.get("planner_policy_suspended", False):
+                bb["MOVE_WATCHDOG_PAUSE_EPOCH"] = int(
+                    bb.get("MOVE_WATCHDOG_PAUSE_EPOCH", 0) or 0
+                ) + 1
+            bb["planner_policy_suspended"] = True
 
         if not self.started or self.paused:
             _mark_planner_paused()
@@ -294,6 +298,7 @@ class BottingTreeTicksMixin:
             bb['PLANNER_OWNER'] = PlannerStatus.OWNER_PLANNER.value
             return BehaviorTree.NodeState.RUNNING
 
+        bb.pop('planner_policy_suspended', None)
         self._last_planner_gate_state = 'planner_tick'
         bb['PLANNER_STATUS'] = PlannerStatus.TICK.value
         bb['PLANNER_OWNER'] = PlannerStatus.OWNER_PLANNER.value

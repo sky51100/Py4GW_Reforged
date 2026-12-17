@@ -1408,6 +1408,14 @@ class BTMovement:
             timeout_state["last_avoidance_target"] = None
             timeout_state["best_avoidance_distance"] = None
 
+        def _reset_after_planner_pause(node: BehaviorTree.Node) -> bool:
+            epoch = int(node.blackboard.get("MOVE_WATCHDOG_PAUSE_EPOCH", 0) or 0)
+            if timeout_state["planner_pause_epoch"] == epoch:
+                return False
+            _reset_timeout()
+            timeout_state["planner_pause_epoch"] = epoch
+            return True
+
         def _timeout_legacy(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
             """
             Watch the active waypoint for movement timeout conditions.
@@ -1442,10 +1450,7 @@ class BTMovement:
             is_paused: bool = bool(pause_reason)
 
             now: int = Utils.GetBaseTimestamp()
-            pause_epoch = int(node.blackboard.get("MOVE_WATCHDOG_PAUSE_EPOCH", 0) or 0)
-            if timeout_state["planner_pause_epoch"] != pause_epoch:
-                _reset_timeout()
-                timeout_state["planner_pause_epoch"] = pause_epoch
+            if _reset_after_planner_pause(node):
                 return BehaviorTree.NodeState.RUNNING
 
             if is_paused:
@@ -1542,10 +1547,7 @@ class BTMovement:
             # The global Planner gate prevents MoveTimeout from receiving any
             # ticks during combat/loot/recovery. The first tick after that gate
             # must start a fresh inactivity window, not count the battle time.
-            pause_epoch = int(node.blackboard.get("MOVE_WATCHDOG_PAUSE_EPOCH", 0) or 0)
-            if timeout_state["planner_pause_epoch"] != pause_epoch:
-                _reset_timeout()
-                timeout_state["planner_pause_epoch"] = pause_epoch
+            if _reset_after_planner_pause(node):
                 return BehaviorTree.NodeState.RUNNING
             if state["path_points"] is None or state["path_index"] >= len(state["path_points"]):
                 _reset_timeout()
