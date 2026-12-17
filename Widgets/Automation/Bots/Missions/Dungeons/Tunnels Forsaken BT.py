@@ -92,6 +92,7 @@ _use_hard_mode = True
 _six_men = False
 _restock_conset = True
 _activate_conset = True
+_prefer_heroes_trifecta = False
 _restock_pcons = True
 _activate_pcons = True
 _restock_morale_cons = True
@@ -106,7 +107,7 @@ _inventory_min_salvage_kits = 2
 
 _runtime_consumables_enabled = True
 _runtime_looting_enabled = True
-_configured_consumable_upkeeps: tuple[int, ...] | None = None
+_configured_consumable_upkeeps: tuple[tuple[int, ...], bool] | None = None
 _inventory_status_snapshot: dict[str, dict[str, object]] = {}
 
 # Direct multibox PCon runtime state.
@@ -173,7 +174,7 @@ botting_tree: BottingTree | None = None
 def _load_settings() -> None:
     global _restock_quantities
     global _settings_loaded
-    global _use_hard_mode, _six_men, _restock_conset, _activate_conset
+    global _use_hard_mode, _six_men, _restock_conset, _activate_conset, _prefer_heroes_trifecta
     global _restock_pcons, _activate_pcons, _restock_morale_cons, _activate_morale_cons, _use_summoning_stone, _auto_loot
     global _inventory_maintenance_enabled, _inventory_min_free_slots
     global _inventory_min_id_kits, _inventory_min_salvage_kits
@@ -187,6 +188,7 @@ def _load_settings() -> None:
     _six_men = _settings.get_bool(_SETTINGS_SECTION, "SixMen", False)
     _restock_conset = _settings.get_bool(_SETTINGS_SECTION, "RestockConset", True)
     _activate_conset = _settings.get_bool(_SETTINGS_SECTION, "ActivateConset", True)
+    _prefer_heroes_trifecta = _settings.get_bool(_SETTINGS_SECTION, "PreferHeroesTrifecta", False)
     _restock_pcons = _settings.get_bool(_SETTINGS_SECTION, "RestockPcons", True)
     _activate_pcons = _settings.get_bool(_SETTINGS_SECTION, "ActivatePcons", True)
     _restock_morale_cons = _settings.get_bool(_SETTINGS_SECTION, "RestockMoraleCons", _restock_pcons)
@@ -209,6 +211,7 @@ def _save_settings() -> None:
     _settings.set(_SETTINGS_SECTION, "SixMen", _six_men)
     _settings.set(_SETTINGS_SECTION, "RestockConset", _restock_conset)
     _settings.set(_SETTINGS_SECTION, "ActivateConset", _activate_conset)
+    _settings.set(_SETTINGS_SECTION, "PreferHeroesTrifecta", _prefer_heroes_trifecta)
     _settings.set(_SETTINGS_SECTION, "RestockPcons", _restock_pcons)
     _settings.set(_SETTINGS_SECTION, "ActivatePcons", _activate_pcons)
     _settings.set(_SETTINGS_SECTION, "RestockMoraleCons", _restock_morale_cons)
@@ -1081,6 +1084,7 @@ def _configure_runtime_upkeeps(
         resurrection_scroll=True,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=enabled_consumables,
+        prefer_heroes_trifecta=_prefer_heroes_trifecta,
         enable_party_wipe_recovery=True,
         enable_nearest_shrine_recovery=True,
         heroai_state_logging=False,
@@ -1093,11 +1097,11 @@ def _configure_runtime_upkeeps(
         retry_cycle_delay_ms=15_000,
         log=True,
     )
-    _configured_consumable_upkeeps = enabled_consumables
+    _configured_consumable_upkeeps = (enabled_consumables, _prefer_heroes_trifecta)
 
 
 def _sync_runtime_upkeeps() -> None:
-    if _enabled_consumable_upkeeps() != _configured_consumable_upkeeps:
+    if (_enabled_consumable_upkeeps(), _prefer_heroes_trifecta) != _configured_consumable_upkeeps:
         _configure_runtime_upkeeps()
 
 
@@ -1548,7 +1552,7 @@ def _on_map_or_skip(
 
 
 def _draw_run_config() -> None:
-    global _use_hard_mode, _six_men, _restock_conset, _activate_conset
+    global _use_hard_mode, _six_men, _restock_conset, _activate_conset, _prefer_heroes_trifecta
     global _restock_pcons, _activate_pcons, _restock_morale_cons, _activate_morale_cons, _use_summoning_stone, _auto_loot
     global _inventory_maintenance_enabled, _inventory_min_free_slots
     global _inventory_min_id_kits, _inventory_min_salvage_kits
@@ -1562,6 +1566,7 @@ def _draw_run_config() -> None:
         ("6 men (Start from Yak's Bend)", "_six_men", False),
         ("Restock conset from storage", "_restock_conset", False),
         ("Activate / maintain conset", "_activate_conset", True),
+        ("Prefer Heroes' Trifecta", "_prefer_heroes_trifecta", True),
         ("Restock pcons from storage", "_restock_pcons", False),
         ("Activate / maintain pcons", "_activate_pcons", True),
         ("Use summoning stones", "_use_summoning_stone", False),
@@ -2827,6 +2832,7 @@ def _configure_botting_tree(tree: BottingTree) -> None:
         resurrection_scroll=True,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=_enabled_consumable_upkeeps(),
+        prefer_heroes_trifecta=_prefer_heroes_trifecta,
         enable_party_wipe_recovery=True,
         enable_nearest_shrine_recovery=True,
         heroai_state_logging=False,

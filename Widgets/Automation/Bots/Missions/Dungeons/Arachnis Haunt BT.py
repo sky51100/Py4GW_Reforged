@@ -348,6 +348,7 @@ _settings_loaded = False
 _use_hard_mode = True
 _restock_conset = True
 _activate_conset = True
+_prefer_heroes_trifecta = False
 _restock_pcons = True
 _activate_pcons = True
 _restock_morale_cons = True
@@ -362,7 +363,7 @@ _inventory_min_salvage_kits = 2
 _inventory_status_snapshot: dict[str, _InventoryStatus] = {}
 
 _runtime_consumables_enabled = True
-_configured_consumable_upkeeps: tuple[int, ...] | None = None
+_configured_consumable_upkeeps: tuple[tuple[int, ...], bool] | None = None
 
 _PCON_DIRECT_DISPATCH_INTERVAL_MS = 650
 _pcon_direct_index = 0
@@ -427,7 +428,7 @@ def _load_settings() -> None:
     global _restock_quantities
     global _settings_loaded
     global _use_hard_mode
-    global _restock_conset, _activate_conset
+    global _restock_conset, _activate_conset, _prefer_heroes_trifecta
     global _restock_pcons, _activate_pcons, _restock_morale_cons, _activate_morale_cons
     global _use_summoning_stone
     global _inventory_maintenance_enabled
@@ -454,6 +455,7 @@ def _load_settings() -> None:
         "ActivateConset",
         True,
     )
+    _prefer_heroes_trifecta = _settings.get_bool(_SETTINGS_SECTION, "PreferHeroesTrifecta", False)
     _restock_pcons = _settings.get_bool(
         _SETTINGS_SECTION,
         "RestockPcons",
@@ -510,6 +512,7 @@ def _save_settings() -> None:
     _settings.set(_SETTINGS_SECTION, "HardMode", _use_hard_mode)
     _settings.set(_SETTINGS_SECTION, "RestockConset", _restock_conset)
     _settings.set(_SETTINGS_SECTION, "ActivateConset", _activate_conset)
+    _settings.set(_SETTINGS_SECTION, "PreferHeroesTrifecta", _prefer_heroes_trifecta)
     _settings.set(_SETTINGS_SECTION, "RestockPcons", _restock_pcons)
     _settings.set(_SETTINGS_SECTION, "ActivatePcons", _activate_pcons)
     _settings.set(_SETTINGS_SECTION, "RestockMoraleCons", _restock_morale_cons)
@@ -657,6 +660,7 @@ def _configure_runtime_upkeeps() -> None:
         resurrection_scroll=True,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=enabled_consumables,
+        prefer_heroes_trifecta=_prefer_heroes_trifecta,
         enable_party_wipe_recovery=True,
         enable_nearest_shrine_recovery=True,
         heroai_state_logging=False,
@@ -671,17 +675,17 @@ def _configure_runtime_upkeeps() -> None:
         log=True,
     )
 
-    _configured_consumable_upkeeps = enabled_consumables
+    _configured_consumable_upkeeps = (enabled_consumables, _prefer_heroes_trifecta)
 
 
 def _sync_consumable_upkeeps() -> None:
-    if _enabled_consumable_upkeeps() != _configured_consumable_upkeeps:
+    if (_enabled_consumable_upkeeps(), _prefer_heroes_trifecta) != _configured_consumable_upkeeps:
         _configure_runtime_upkeeps()
 
 
 def _draw_run_config() -> None:
     global _use_hard_mode
-    global _restock_conset, _activate_conset
+    global _restock_conset, _activate_conset, _prefer_heroes_trifecta
     global _restock_pcons, _activate_pcons, _restock_morale_cons, _activate_morale_cons
     global _use_summoning_stone
     global _inventory_maintenance_enabled
@@ -721,6 +725,13 @@ def _draw_run_config() -> None:
         _activate_conset = value
         changed = True
         upkeep_changed = True
+
+    value = PyImGui.checkbox("Prefer Heroes' Trifecta", _prefer_heroes_trifecta)
+    if value != _prefer_heroes_trifecta:
+        _prefer_heroes_trifecta = value
+        changed = True
+        upkeep_changed = True
+    PyImGui.text_wrapped("Prefer Trifecta when available; otherwise use the classic conset.")
 
     PyImGui.separator()
     PyImGui.text("Personal consumables")
@@ -4795,6 +4806,7 @@ def _configure_botting_tree(
         resurrection_scroll=True,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=_enabled_consumable_upkeeps(),
+        prefer_heroes_trifecta=_prefer_heroes_trifecta,
         enable_party_wipe_recovery=True,
         enable_nearest_shrine_recovery=True,
         heroai_state_logging=False,

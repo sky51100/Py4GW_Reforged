@@ -70,6 +70,7 @@ _use_hard_mode = True
 _restock_conset = True
 _restock_uw_scrolls = True
 _activate_conset = True
+_prefer_heroes_trifecta = False
 _limit_conset_2h = False
 _CONSET_LIMIT_MS = 2 * 60 * 60 * 1000
 _restock_pcons = True
@@ -162,6 +163,7 @@ def _load_settings() -> None:
         ("HardMode", "_use_hard_mode"),
         ("RestockUWScrolls", "_restock_uw_scrolls"),
         ("RestockConset", "_restock_conset"), ("ActivateConset", "_activate_conset"),
+        ("PreferHeroesTrifecta", "_prefer_heroes_trifecta"),
         ("LimitConset2h", "_limit_conset_2h"),
         ("RestockPcons", "_restock_pcons"), ("ActivatePcons", "_activate_pcons"),
         ("RestockMorale", "_restock_morale"), ("ActivateMorale", "_activate_morale"),
@@ -187,6 +189,7 @@ def _save_settings() -> None:
         "HardMode": _use_hard_mode,
         "RestockUWScrolls": _restock_uw_scrolls,
         "RestockConset": _restock_conset, "ActivateConset": _activate_conset,
+        "PreferHeroesTrifecta": _prefer_heroes_trifecta,
         "LimitConset2h": _limit_conset_2h,
         "RestockPcons": _restock_pcons, "ActivatePcons": _activate_pcons,
         "RestockMorale": _restock_morale, "ActivateMorale": _activate_morale,
@@ -223,6 +226,7 @@ def _draw_run_config() -> None:
         ("UW Entry", "Restock UW passage scrolls (leader only)", "_restock_uw_scrolls"),
         ("Conset", "Restock conset from storage", "_restock_conset"),
         ("Conset", "Activate / maintain conset", "_activate_conset"),
+        ("Conset", "Prefer Heroes' Trifecta", "_prefer_heroes_trifecta"),
         ("Conset", "Stop conset upkeep after 2h in UW", "_limit_conset_2h"),
         ("Personal PCons", "Restock pcons from storage", "_restock_pcons"),
         ("Personal PCons", "Activate / maintain pcons", "_activate_pcons"),
@@ -238,7 +242,7 @@ def _draw_run_config() -> None:
         if new != old:
             globals()[name]=new
             _save_settings()
-            if name in ("_activate_conset", "_limit_conset_2h"):
+            if name in ("_activate_conset", "_limit_conset_2h", "_prefer_heroes_trifecta"):
                 _sync_upkeeps(force=True)
     PyImGui.text_wrapped("Party heroes are configured in Party. UW passage scroll stock is configured in Restock and withdrawn only by the leader before entry.")
     global _inventory_maintenance_enabled, _inventory_min_free_slots
@@ -1365,10 +1369,10 @@ def _sync_upkeeps(*, force: bool=False) -> None:
     if botting_tree is None:
         return
     target=_enabled_upkeeps()
-    if not force and target==_configured_upkeeps:
+    if not force and (target, _prefer_heroes_trifecta)==_configured_upkeeps:
         return
     _configure(botting_tree)
-    _configured_upkeeps=target
+    _configured_upkeeps=(target, _prefer_heroes_trifecta)
     if not target and _activate_conset and _conset_time_limit_reached():
         _uw_log("[Conset] Two-hour instance limit reached; conset upkeep disabled.")
 
@@ -4105,6 +4109,7 @@ def _configure(tree: BottingTree) -> None:
         # the Core automatic handler: it may resign mid-Underworld on low space.
         auto_inventory_handler_enabled=False,
         consumable_upkeeps=_enabled_upkeeps(),
+        prefer_heroes_trifecta=_prefer_heroes_trifecta,
         enable_party_wipe_recovery=False,
         heroai_state_logging=False,
     )
