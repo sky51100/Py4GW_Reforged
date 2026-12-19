@@ -5964,7 +5964,7 @@ def ClearFendiArenaWithBossPriority() -> BehaviorTree:
                 pass
             return target_id, "FendiName"
 
-        return (min(enemies, key=lambda aid: _fendi_distance_sq(aid, player_xy)), 'NearestEnemy')
+        return 0, "WaitingForFendi"
 
     def _fight(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
         now_ms = int(time.monotonic() * 1000.0)
@@ -6015,6 +6015,9 @@ def ClearFendiArenaWithBossPriority() -> BehaviorTree:
             return BehaviorTree.NodeState.SUCCESS
 
         target_id, priority_label = _choose_target(enemies)
+        if not target_id:
+            state["last_target_id"] = 0
+            return BehaviorTree.NodeState.RUNNING
         target_changed = int(state["last_target_id"]) != int(target_id)
         interaction_due = now_ms - int(state["last_interact_ms"]) >= FENDI_TARGET_INTERVAL_MS
 
