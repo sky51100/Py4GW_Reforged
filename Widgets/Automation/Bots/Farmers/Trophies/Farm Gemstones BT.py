@@ -16,7 +16,7 @@ from Py4GWCoreLib import (
     Range,
     Routines,
 )
-from Py4GWCoreLib.py4gwcorelib_src.system_settings.name_obfuscation import get_controller as get_name_obfuscation_controller
+from Py4GWCoreLib.py4gwcorelib_src.system_settings.name_obfuscation import display_account_name
 from Py4GWCoreLib.BottingTree import BottingTree
 from Py4GWCoreLib.ImGui_src.types import Alignment
 from Py4GWCoreLib import ImGui
@@ -240,16 +240,7 @@ def _known_account_keys() -> list[str]:
 
 
 def _account_label(key: str) -> str:
-    character_name = _char_names.get(key)
-    controller = get_name_obfuscation_controller()
-
-    if controller.enabled:
-        return (
-            controller.alias_for(character_name or "")
-            or "Anonymous"
-        )
-
-    return character_name or _display_email(key)
+    return display_account_name(_char_names.get(key), _display_email(key))
 
 
 def _ensure_drop_account(
@@ -669,7 +660,7 @@ def CaptureGemstoneInventory(*, after_run: bool) -> BehaviorTree:
                         MODULE_NAME,
                         (
                             "[Statistics] Inventory query timeout: "
-                            f"{email}, model={model_id}."
+                            f"{_account_label(_account_key(email))}, model={model_id}."
                         ),
                         PySystem.Console.MessageType.Warning,
                     )
@@ -1236,9 +1227,8 @@ def _shared_accounts() -> list[object]:
 def _shared_account_label(account: object) -> str:
     agent_data = getattr(account, "AgentData", None)
     character_name = str(getattr(agent_data, "CharacterName", "") or "").strip()
-    return character_name or str(
-        getattr(account, "AccountEmail", "") or "Unknown account"
-    )
+    fallback = str(getattr(account, "AccountEmail", "") or "Unknown account")
+    return display_account_name(character_name, fallback)
 
 
 def _summoning_target_accounts() -> list[tuple[str, str]]:
@@ -1254,7 +1244,7 @@ def _summoning_target_accounts() -> list[tuple[str, str]]:
 
     local_email = str(Player.GetAccountEmail() or "").strip()
     if local_email and local_email not in seen:
-        targets.append((local_email, str(Player.GetName() or local_email)))
+        targets.append((local_email, display_account_name(str(Player.GetName() or ""), local_email)))
 
     return targets
 

@@ -11,6 +11,7 @@ import PySystem
 import PyImGui
 
 from Py4GWCoreLib import Agent, AgentArray, GLOBAL_CACHE, Inventory, Map, Player, SharedCommandType
+from Py4GWCoreLib.py4gwcorelib_src.system_settings.name_obfuscation import display_account_name
 from Py4GWCoreLib.BottingTree import BottingTree
 from Py4GWCoreLib.ImGui_src.types import Alignment
 from Py4GWCoreLib import ImGui
@@ -188,7 +189,6 @@ _char_names: dict[str, str] = {}
 # Session-only statistics.
 _session_runs = 0
 _session_gb: dict[str, int] = {}
-_scramble_accounts = False
 
 # Active and most recently completed timings.
 _t_run_start = 0.0
@@ -296,12 +296,7 @@ def _display_email(key: str) -> str:
 
 
 def _account_label(key: str) -> str:
-    if not _scramble_accounts:
-        return _char_names.get(key) or _display_email(key)
-
-    keys = sorted(set(_gb_drops) | set(_session_gb) | set(_char_names))
-    index = keys.index(key) + 1 if key in keys else 0
-    return f"Player {index}"
+    return display_account_name(_char_names.get(key), _display_email(key))
 
 
 def _refresh_character_names() -> bool:
@@ -1184,7 +1179,8 @@ def _inventory_accounts() -> list[object]:
 def _shared_account_label(account: object) -> str:
     agent_data = getattr(account, "AgentData", None)
     character_name = str(getattr(agent_data, "CharacterName", "") or "").strip()
-    return character_name or str(getattr(account, "AccountEmail", "") or "Unknown account")
+    fallback = str(getattr(account, "AccountEmail", "") or "Unknown account")
+    return display_account_name(character_name, fallback)
 
 
 def _inventory_target_accounts() -> list[tuple[str, str]]:
@@ -1197,7 +1193,7 @@ def _inventory_target_accounts() -> list[tuple[str, str]]:
             targets.append((email, _shared_account_label(account)))
     local_email = str(Player.GetAccountEmail() or "").strip()
     if local_email and local_email not in seen:
-        targets.append((local_email, str(Player.GetName() or local_email)))
+        targets.append((local_email, display_account_name(str(Player.GetName() or ""), local_email)))
     return targets
 
 
@@ -2517,7 +2513,6 @@ def _reset_statistics() -> None:
 def _draw_statistics() -> None:
     from Py4GWCoreLib import Color
 
-    global _scramble_accounts
 
     _load_statistics()
     if _refresh_character_names():
@@ -2564,12 +2559,6 @@ def _draw_statistics() -> None:
     PyImGui.separator()
     PyImGui.spacing()
 
-    _scramble_accounts = PyImGui.checkbox(
-        "Hide Account Names",
-        _scramble_accounts,
-    )
-
-    PyImGui.same_line()
 
     if PyImGui.button("Reset Statistics"):
         _reset_statistics()
