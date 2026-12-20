@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 from typing import TypedDict
-
+import PyItem
 from collections.abc import Callable, Sequence
 import os
 import time
@@ -386,7 +386,7 @@ L1_PATH_AFTER_DOOR = [
 TORCH_MODEL_IDS = (22341, 22342)
 TORCH_BUFF_ID = 2545
 # Temporary diagnostic mode for torch pickup. Disable after testing.
-TORCH_DIAGNOSTICS = False
+TORCH_DIAGNOSTICS = True
 TORCH_PROGRESS_LOGS = False
 SHARDS_MOVEMENT_LOGS = False
 TORCH_DIAGNOSTIC_INTERVAL_MS = 3_000
@@ -4350,6 +4350,14 @@ def _log_torch_ground_diagnostics() -> None:
                         item_id = int(Agent.GetItemAgentItemID(agent_id) or 0)
                         if item_id > 0:
                             model_id = int(GLOBAL_CACHE.Item.GetModelID(item_id) or 0)
+                            direct_model_id = int(PyItem.PyItem(item_id).model_id or 0)
+                            if direct_model_id != model_id:
+                                PySystem.Console.Log(
+                                    MODULE_NAME,
+                                    f"[Torch Cache] ItemID={item_id}, "
+                                    f"Cached={model_id}, Direct={direct_model_id}",
+                                    PySystem.Console.MessageType.Warning,
+                                )
                         x, y = Agent.GetXY(agent_id)
                         player_distance = ((float(x) - float(px)) ** 2 + (float(y) - float(py)) ** 2) ** 0.5
                         if drop_pos is not None:
@@ -6072,6 +6080,7 @@ def Level3_FendiFight() -> BehaviorTree:
                 ClearFendiArenaWithBossPriority(),
                 name="Fendi Priority Combat - Trap Avoid",
             ),
+            _record_run_end_node(),
             ShardsCombatTrapAvoid(
                 BT.ClearEnemiesInArea(Vec2f(*FENDI_FIGHT_CENTER), radius=FENDI_FIGHT_RADIUS, log=True),
                 name="Fendi Final Clear - Trap Avoid",
@@ -6107,7 +6116,6 @@ def Level3_Chest() -> BehaviorTree:
             ShardsTrapMove(Vec2f(-15198.0, 16839.0), pause_on_combat=False, log=False),
             ShardsTrapMove(FENDI_CHEST_SAFE_POSITION, pause_on_combat=False, log=False),
             # The timed run ends at the chest, immediately before interaction.
-            _record_run_end_node(),
             # From this point until the next Level 1 start, consets, direct PCons
             # and summoning-stone usage/recovery are all suspended. Auto-loot stays on.
             _runtime_consumable_upkeep_node(False),
@@ -6402,7 +6410,7 @@ def _level3_planner_steps() -> list[PlannerStep]:
         ],
         # Fendi route and final chest stay outside the early-route skip.
         ("Level 3 Brigant Door", Level3_BrigantDoor),
-        *_vanquish_point_steps("Level 3 Route To Fendi", SOO_LEVEL_3, L3_FENDI_PATH),
+        *_vanquish_point_steps("Level 3 Route To Fendi", SOO_LEVEL_3, L3_FENDI_PATH, clear_area_radius=Range.Area.value, pause_on_combat=True),
         ("Level 3 Fendi Boss Fight", Level3_FendiFight),
         ("Level 3 Chest", Level3_Chest),
     ]
