@@ -26,8 +26,6 @@ from Py4GWCoreLib.GlobalCache.WhiteboardLocks import post_loot_lock, clear_loot_
 from Py4GWCoreLib.Py4GWcorelib import Keystroke
 from Py4GWCoreLib.Quest import Quest
 from Py4GWCoreLib.enums_src.Model_enums import ModelID
-from Widgets.Automation.Helpers import Pycons as PyconsHelper
-from Widgets.Automation.Helpers.Pycons import pycons_should_consume_broadcast_item
 from Py4GWCoreLib.py4gwcorelib_src.WidgetManager import get_widget_handler
 from Py4GWCoreLib.GlobalCache.shared_memory_src.SharedMessageStruct import SharedMessageStruct
 from Py4GWCoreLib.GlobalCache.shared_memory_src.Globals import SHMEM_MAX_NUMBER_OF_SKILLS
@@ -52,7 +50,6 @@ width, height = 0, 0
 # lock, rapid ShMem dispatches create multiple simultaneous coroutines.
 _merchant_busy: bool = False
 MERCHANT_RULES_WIDGET_NAME = "Merchant Rules"
-PYCONS_WIDGET_NAME = "Pycons"
 _pcon_last_exec_ms_by_signature: dict[tuple[str, tuple[int, int, int, int]], int] = {}
 PCON_EXEC_DEDUP_MS = 500
 _pending_widget_enables: list[str] = []
@@ -221,16 +218,6 @@ def _get_merchant_rules_widget():
         if widget_instance is not None:
             return widget_instance
     return None
-
-
-def _get_pycons_widget_module():
-    widget_handler = get_widget_handler()
-    widget_info = widget_handler.get_widget_info(PYCONS_WIDGET_NAME)
-    if not widget_info:
-        return None
-    if not bool(getattr(widget_info, "enabled", False)):
-        return None
-    return getattr(widget_info, "module", None)
 
 
 def _message_type_name(command: SharedCommandType | None) -> str:
@@ -719,83 +706,9 @@ def DrawWindow():
 
 # endregion
 # region HeroAI Snapshot
-# A scoped local pause owns the bottom entry of Messaging's existing snapshot
-# stack. A heartbeat lets the normal stale-snapshot healer recover options
-# even if the caller stops ticking or its widget is unloaded unexpectedly.
-_hero_ai_pause_leases: dict[str, tuple[str, float]] = {}
-
-
-def AcquireHeroAIPause(owner: str, *, lease_ms: int = 2000) -> bool:
-    """Suspend this client's HeroAI options while a local caller renews a lease.
-
-    Call on the active Messaging widget, not a separately imported copy.
-    The lease is exclusive. A running suspending message keeps ownership of
-    its own interaction; retry the acquire when that message has finished.
-    """
-    email = str(Player.GetAccountEmail() or '').strip()
-    if not owner or not email:
-        return False
-    existing = _hero_ai_pause_leases.get(email)
-    if existing is not None and existing[0] != owner:
-        return False
-    if GLOBAL_CACHE.ShMem.GetHeroAIOptionsFromEmail(email) is None:
-        return False
-    if _has_active_hero_ai_suspending_message(email):
-        if existing is not None:
-            _hero_ai_pause_leases[email] = (owner, time.monotonic() + max(500, min(5000, lease_ms)) / 1000.0)
-        return False
-    if existing is None:
-        # Do not acquire underneath a snapshot owned by an earlier command.
-        if hero_ai_snapshots.get(email) or not SnapshotHeroAIOptions(email):
-            return False
-    _hero_ai_pause_leases[email] = (owner, time.monotonic() + max(500, min(5000, lease_ms)) / 1000.0)
-    try:
-        if not _hero_ai_options_all_disabled(email):
-            DisableHeroAIOptions(email)
-    except Exception as exc:
-        _hero_ai_pause_leases[email] = (owner, 0.0)
-        ConsoleLog(MODULE_NAME, f'Cannot apply scoped HeroAI pause: {exc}', Console.MessageType.Warning, True)
-        return False
-    return True
-
-
-def ReleaseHeroAIPause(owner: str) -> None:
-    """Release the local caller's lease; Messaging retries deferred restoration."""
-    email = str(Player.GetAccountEmail() or '').strip()
-    existing = _hero_ai_pause_leases.get(email)
-    if existing is not None and existing[0] == owner:
-        _hero_ai_pause_leases[email] = (owner, 0.0)
-        HealStaleHeroAISnapshot(email)
-
-
-def _heal_scoped_hero_ai_pause(account_email: str) -> bool:
-    lease = _hero_ai_pause_leases.get(account_email)
-    if lease is None:
-        return False
-    if _has_active_hero_ai_suspending_message(account_email):
-        return True
-    if GLOBAL_CACHE.ShMem.GetHeroAIOptionsFromEmail(account_email) is None:
-        return True
-    snapshots = hero_ai_snapshots.get(account_email)
-    if not snapshots:
-        ConsoleLog(MODULE_NAME, 'Scoped HeroAI pause lost its snapshot; refusing to enable options blindly.', Console.MessageType.Warning, True)
-        _hero_ai_pause_leases.pop(account_email, None)
-        return True
-    # No suspending message remains. Retain the original scope snapshot only;
-    # any stale nested command snapshots describe the already suspended state.
-    del snapshots[1:]
-    if time.monotonic() < lease[1]:
-        if not _hero_ai_options_all_disabled(account_email):
-            DisableHeroAIOptions(account_email)
-        return True
-    _hero_ai_pause_leases.pop(account_email, None)
-    try:
-        RestoreHeroAISnapshot(account_email)
-    except Exception as exc:
-        _hero_ai_pause_leases[account_email] = lease
-        ConsoleLog(MODULE_NAME, f'Cannot restore scoped HeroAI pause; will retry: {exc}', Console.MessageType.Warning, True)
-    return True
-
+_heroai_holds: dict[str, int] = {}
+# account -> {owner: expires_at_ms} for holds taken as a lease (see AcquireHeroAIHold).
+_heroai_leases: dict[str, dict[str, int]] = {}
 
 def SnapshotHeroAIOptions(account_email: str) -> bool:
     """Capture the current options before a suspending command."""
@@ -825,9 +738,6 @@ def RestoreHeroAISnapshot(account_email: str):
     if not account_email:
         return
     account_snapshots = hero_ai_snapshots.get(account_email, [])
-    if account_email in _hero_ai_pause_leases and len(account_snapshots) <= 1:
-        return
-
     if not account_snapshots:
         EnableHeroAIOptions(account_email)  # If no snapshot, just enable everything to be safe
         ConsoleLog(MODULE_NAME, "No Hero AI snapshot found, enabling all options as fallback.", Console.MessageType.Warning, True)
@@ -899,7 +809,8 @@ def HealStaleHeroAISnapshot(account_email: str) -> None:
     global hero_ai_snapshots
     if not account_email:
         return
-    if _heal_scoped_hero_ai_pause(account_email):
+
+    if int(_heroai_holds.get(str(account_email), 0)) > 0:
         return
 
     account_snapshots = hero_ai_snapshots.get(account_email, [])
@@ -956,6 +867,109 @@ def EnableHeroAIOptions(account_email: str):
 
 
 # endregion
+
+def _heroai_now_ms() -> int:
+    return int(PySystem.get_tick_count64())
+
+
+def _acquire_heroai_hold(normalized: str) -> None:
+    existing_holds = int(_heroai_holds.get(normalized, 0))
+    _heroai_holds[normalized] = existing_holds + 1
+    if existing_holds > 0:
+        return
+    snapshot_taken = False
+    try:
+        SnapshotHeroAIOptions(normalized)
+        snapshot_taken = True
+        DisableHeroAIOptions(normalized)
+    except Exception:
+        restoration_deferred = False
+        if snapshot_taken:
+            try:
+                RestoreHeroAISnapshot(normalized)
+            except Exception:
+                restoration_deferred = True
+        if not restoration_deferred:
+            _heroai_holds.pop(normalized, None)
+        raise
+
+
+def _release_heroai_hold(normalized: str) -> None:
+    existing_holds = int(_heroai_holds.get(normalized, 0))
+    if existing_holds <= 0:
+        return
+    if existing_holds > 1:
+        _heroai_holds[normalized] = existing_holds - 1
+        return
+    RestoreHeroAISnapshot(normalized)
+    _heroai_holds.pop(normalized, None)
+
+
+def AcquireHeroAIHold(account_email: str, owner: str = "", lease_ms: int = 0) -> None:
+    """Suspend through the existing snapshot owner until its final hold releases.
+
+    With ``owner`` and ``lease_ms`` the hold is a lease: calling again with the same owner
+    renews it, and if it is not renewed in time Messaging releases it on its own
+    (``ExpireHeroAIHolds``), so HeroAI comes back even if the holder stopped or crashed.
+    Without them the hold lasts until ``ReleaseHeroAIHold``.
+    """
+    normalized = str(account_email or "")
+    if not normalized:
+        return
+    leased = bool(owner) and int(lease_ms) > 0
+    if leased:
+        leases = _heroai_leases.get(normalized, {})
+        if owner in leases:
+            leases[owner] = _heroai_now_ms() + int(lease_ms)
+            return
+    _acquire_heroai_hold(normalized)
+    if leased:
+        _heroai_leases.setdefault(normalized, {})[owner] = _heroai_now_ms() + int(lease_ms)
+
+
+def ReleaseHeroAIHold(account_email: str, owner: str = "") -> None:
+    normalized = str(account_email or "")
+    if not normalized:
+        return
+    if owner:
+        leases = _heroai_leases.get(normalized, {})
+        if owner not in leases:
+            return
+        # Release first: if the restore fails the lease stays, and expiry retries it.
+        if GLOBAL_CACHE.ShMem.GetHeroAIOptionsFromEmail(normalized) is None:
+            raise RuntimeError(f"HeroAI options for {normalized} are unavailable")
+        _release_heroai_hold(normalized)
+        leases.pop(owner, None)
+        if not leases:
+            _heroai_leases.pop(normalized, None)
+        return
+    _release_heroai_hold(normalized)
+
+
+def ExpireHeroAIHolds() -> None:
+    """Release every lease that was not renewed in time and bring HeroAI back."""
+    now = _heroai_now_ms()
+    for account_email, leases in list(_heroai_leases.items()):
+        for owner, expires_at in list(leases.items()):
+            if int(expires_at) > now:
+                continue
+            try:
+                ReleaseHeroAIHold(account_email, owner)
+                ConsoleLog(
+                    MODULE_NAME,
+                    f"HeroAI hold '{owner}' was not renewed in time; released it.",
+                    Console.MessageType.Warning,
+                    True,
+                )
+            except Exception as exc:
+                leases[owner] = now + 1_000  # retry once a second, not every frame
+                ConsoleLog(
+                    MODULE_NAME,
+                    f"Could not release expired HeroAI hold '{owner}': {exc}; retrying.",
+                    Console.MessageType.Warning,
+                    True,
+                )
+
 
 # region InviteToParty
 
@@ -1499,9 +1513,6 @@ def MerchantItems(index: int, message: SharedMessageStruct):
         salvage_kits_target = 0
 
     SnapshotHeroAIOptions(message.ReceiverEmail)
-    _inv_widget_mi = get_widget_handler().get_widget_info("Inventory Plus")
-    if _inv_widget_mi:
-        _inv_widget_mi.pause()
     try:
         DisableHeroAIOptions(message.ReceiverEmail)
         yield from Routines.Yield.wait(100)
@@ -1521,8 +1532,6 @@ def MerchantItems(index: int, message: SharedMessageStruct):
         )
     finally:
         _merchant_busy = False
-        if _inv_widget_mi:
-            _inv_widget_mi.resume()
         RestoreHeroAISnapshot(message.ReceiverEmail)
         GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
 # endregion
@@ -1596,9 +1605,6 @@ def MerchantMaterials(index: int, message: SharedMessageStruct):
         return
 
     SnapshotHeroAIOptions(message.ReceiverEmail)
-    _inv_widget = get_widget_handler().get_widget_info("Inventory Plus")
-    if _inv_widget:
-        _inv_widget.pause()
     try:
         DisableHeroAIOptions(message.ReceiverEmail)
         yield from Routines.Yield.wait(100)
@@ -1769,8 +1775,6 @@ def MerchantMaterials(index: int, message: SharedMessageStruct):
             )
     finally:
         _merchant_busy = False
-        if _inv_widget:
-            _inv_widget.resume()
         RestoreHeroAISnapshot(message.ReceiverEmail)
         GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
 # endregion
@@ -1979,36 +1983,43 @@ def UsePcon(index: int, message: SharedMessageStruct):
 def UseSummoningStone(index: int, message: SharedMessageStruct):
     GLOBAL_CACHE.ShMem.MarkMessageAsRunning(message.ReceiverEmail, index)
 
-    # Generic summoning stone detection.
-    bogroot_map = int(Map.GetMapID() or 0) in (615, 616)
-    sickness = has_summoning_sickness(Player.GetAgentID())
-    summon_alive = has_active_party_summon(GLOBAL_CACHE.Party.GetOthers())
-    if sickness or summon_alive:
-        if bogroot_map and sickness and not summon_alive:
-            ConsoleLog(MODULE_NAME, "[Summon] Stone unavailable: Summoning Sickness.", Console.MessageType.Warning, True)
-        GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
-        return
-
-    # The Legionnaire Summoning Crystal consumes one skill point per use.
-    # When no point is available, try ordinary stones rather than ending the
-    # request without a summon (the crystal is reusable and remains in inventory).
-    legionnaire_id = GLOBAL_CACHE.Inventory.GetFirstModelID(ModelID.Legionnaire_Summoning_Crystal.value)
-    current_skill_points = int(Player.GetSkillPointData()[0] or 0)
-    if legionnaire_id and current_skill_points > 0:
-        GLOBAL_CACHE.Inventory.UseItem(legionnaire_id)
-        if bogroot_map:
-            ConsoleLog(MODULE_NAME, "[Summon] Using Legionnaire stone.", Console.MessageType.Info, True)
-        yield from Routines.Yield.wait(500)
+    # Guard against summon spam:
+    # - Summoning Sickness already active
+    # - summon ally already alive nearby/party-side
+    # ExtraData[0]: comma-separated names of party allies that are not summons (escorts).
+    excluded_npc_names = tuple(name for name in _extra_data(message)[0].split(",") if name.strip())
+    if has_summoning_sickness(Player.GetAgentID()) or has_active_party_summon(
+        GLOBAL_CACHE.Party.GetOthers(), excluded_npc_names=excluded_npc_names
+    ):
         GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
         return
 
     player_level = Player.GetLevel()
+
+    # Params[0]: the stone the sender asked for; 0 leaves the choice to the priority below.
+    requested_model_id = int(message.Params[0] or 0)
+    if requested_model_id > 0:
+        igneous_too_high = requested_model_id == ModelID.Igneous_Summoning_Stone.value and player_level >= 20
+        requested_id = 0 if igneous_too_high else GLOBAL_CACHE.Inventory.GetFirstModelID(requested_model_id)
+        if requested_id:
+            GLOBAL_CACHE.Inventory.UseItem(requested_id)
+            yield from Routines.Yield.wait(500)
+        GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
+        return
+
+    legionnaire_id = GLOBAL_CACHE.Inventory.GetFirstModelID(ModelID.Legionnaire_Summoning_Crystal.value)
+    # The crystal requires one available skill point per use.
+    current_skill_points = int(Player.GetSkillPointData()[0] or 0)
+    if legionnaire_id and current_skill_points > 0:
+        GLOBAL_CACHE.Inventory.UseItem(legionnaire_id)
+        yield from Routines.Yield.wait(500)
+        GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
+        return
+
     if player_level < 20:
         igneous_id = GLOBAL_CACHE.Inventory.GetFirstModelID(ModelID.Igneous_Summoning_Stone.value)
         if igneous_id:
             GLOBAL_CACHE.Inventory.UseItem(igneous_id)
-            if bogroot_map:
-                ConsoleLog(MODULE_NAME, "[Summon] Using Igneous stone.", Console.MessageType.Info, True)
             yield from Routines.Yield.wait(500)
             GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
             return
@@ -2040,14 +2051,10 @@ def UseSummoningStone(index: int, message: SharedMessageStruct):
         item_id = GLOBAL_CACHE.Inventory.GetFirstModelID(summon_model)
         if item_id:
             GLOBAL_CACHE.Inventory.UseItem(item_id)
-            if bogroot_map:
-                ConsoleLog(MODULE_NAME, f"[Summon] Using stone model={int(summon_model)}.", Console.MessageType.Info, True)
             yield from Routines.Yield.wait(500)
             GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
             return
 
-    if bogroot_map:
-        ConsoleLog(MODULE_NAME, "[Summon] No usable summoning stone in this account's inventory.", Console.MessageType.Warning, True)
     GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
 # endregion
 
@@ -2715,13 +2722,6 @@ def UseItem(index: int, message: SharedMessageStruct):
         GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
         return
 
-    # Consume policy (team opt-in + per-item selected/enabled) is owned by Pycons;
-    # the router does no config/file I/O.
-    if not pycons_should_consume_broadcast_item(model_id):
-        ConsoleLog(MODULE_NAME, "UseItem: blocked by Pycons consume policy.", Console.MessageType.Info, False)
-        GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
-        return
-
     if _should_block_item_use():
         ConsoleLog(MODULE_NAME, "UseItem: blocked (safety checks).", Console.MessageType.Info, False)
         GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
@@ -2918,25 +2918,6 @@ def UseSkillCombatPrep(index: int, message: SharedMessageStruct):
 #endregion
 
 # region Widget handling
-def Pycons(index: int, message: SharedMessageStruct):
-    GLOBAL_CACHE.ShMem.MarkMessageAsRunning(message.ReceiverEmail, index)
-    try:
-        module = _get_pycons_widget_module()
-        handler = getattr(module, "pycons_handle_shared_message", None) if module is not None else None
-        if callable(handler):
-            handler(message)
-            return
-
-        fallback = getattr(PyconsHelper, "pycons_reply_reload_unavailable_for_message", None)
-        if callable(fallback):
-            fallback(message)
-    except Exception as exc:
-        ConsoleLog(MODULE_NAME, f"Pycons shared-message error: {exc}", Console.MessageType.Error, False)
-    finally:
-        GLOBAL_CACHE.ShMem.MarkMessageAsFinished(message.ReceiverEmail, index)
-    if False:
-        yield None
-
 
 def PauseWidgets(index: int, message: SharedMessageStruct):
     GLOBAL_CACHE.ShMem.MarkMessageAsRunning(message.ReceiverEmail, index)
@@ -3728,7 +3709,7 @@ def ProcessMessages():
         case SharedCommandType.SendDialog:
             GLOBAL_CACHE.Coroutines.append(SendDialog(index, message))
         case SharedCommandType.GetBlessing:
-            pass
+            GLOBAL_CACHE.Coroutines.append(GetBlessing(index, message))
         case SharedCommandType.OpenChest:
             GLOBAL_CACHE.Coroutines.append(OpenChest(index, message))
             pass
@@ -3759,8 +3740,6 @@ def ProcessMessages():
             GLOBAL_CACHE.Coroutines.append(MerchantMaterials(index, message))
         case SharedCommandType.MerchantRules:
             GLOBAL_CACHE.Coroutines.append(MerchantRules(index, message))
-        case SharedCommandType.Pycons:
-            GLOBAL_CACHE.Coroutines.append(Pycons(index, message))
         case SharedCommandType.DisableHeroAI:
             GLOBAL_CACHE.Coroutines.append(MessageDisableHeroAI(index, message))
         case SharedCommandType.EnableHeroAI:
@@ -3866,6 +3845,7 @@ def ProcessMessages():
 
 
 def main():
+    ExpireHeroAIHolds()
     HealStaleHeroAISnapshot(Player.GetAccountEmail())
     _process_pending_widget_enables()
     ProcessMessages()

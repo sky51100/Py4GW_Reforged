@@ -8,16 +8,9 @@ from ..Routines import Routines
 from ..py4gwcorelib_src.BehaviorTree import BehaviorTree
 import PySystem
 
-class _SummoningStoneServiceState(TypedDict):
-    map_id: int
-    map_entered_ms: float
-    saw_active_summon: bool
-    recovering: bool
-    targets: list[tuple[str, str]]
-    target_index: int
-    next_attempt_ms: float
-    next_probe_ms: float
-    no_summon_warning_logged: bool
+
+# Lock target shared by every summoning stone (any positive id works; this one is a summon item).
+_SUMMON_LOCK_MODEL_ID = 37810  # ModelID.Legionnaire_Summoning_Crystal
 
 
 class _PartyMemberRecoveryState(TypedDict):
@@ -31,6 +24,17 @@ class _PartyMemberRecoveryState(TypedDict):
     map_id: int
     recovery_started_ms: float | None
     timed_out_dead_ids: set[int]
+
+
+class _SummoningStoneServiceState(TypedDict):
+    map_id: int
+    map_entered_ms: float
+    saw_active_summon: bool
+    recovering: bool
+    targets: list[tuple[str, str]]
+    target_index: int
+    next_attempt_ms: float
+
 
 class BottingTreeServicesMixin:
 
@@ -567,18 +571,26 @@ class BottingTreeServicesMixin:
         attempt_interval_ms: float = 5000.0,
         retry_cycle_delay_ms: float = 15000.0,
         log: bool = True,
+        only_emails: Sequence[str] | None = None,
+        model_ids: Sequence[int] | Callable[[], Sequence[int]] | None = None,
         excluded_summon_npc_names: Sequence[str] = (),
-        diagnostics: bool = False,
     ) -> BehaviorTree:
         """Keep one summoning-stone ally active for a multibox party.
 
-        The service does not choose an item itself. It asks active accounts in the
-        local party, one at a time, through ``SharedCommandType.UseSummoningStone``.
-        The receiver-side Messaging handler owns inventory priority, Summoning
-        Sickness checks and the final item use. Once an active summon is observed,
-        requests stop; if that summon disappears, a new account-by-account cycle
-        begins. Detailed detection probes and per-account requests are opt-in via
-        diagnostics=True; normal logs only report important state changes/errors.
+        The service asks active accounts in the local party, one at a time, through
+        ``SharedCommandType.UseSummoningStone``. The receiver-side Messaging handler
+        owns Summoning Sickness checks and the final item use. Once an active summon
+        is observed, requests stop; if that summon disappears, a new
+        account-by-account cycle begins.
+
+        ``only_emails`` narrows the accounts asked to that list; None means every
+        party account. ``model_ids`` (or a callable returning them) limits the stones
+        to that list in that order: only accounts carrying one are asked, and the
+        first one they carry is sent as the stone to use. None leaves the choice to
+        the receiver's priority. Requests take the whiteboard consumable-use lock, so
+        several accounts running this service do not summon at the same moment.
+        ``excluded_summon_npc_names`` names party allies that are not summons (escort
+        NPCs such as Tekks); they are ignored here and by the receiving account.
         """
         state: _SummoningStoneServiceState = {
             "map_id": 0,
@@ -588,11 +600,31 @@ class BottingTreeServicesMixin:
             "targets": [],
             "target_index": 0,
             "next_attempt_ms": 0.0,
-            "next_probe_ms": 0.0,
-            "no_summon_warning_logged": False,
         }
         allowed_maps = {int(map_id) for map_id in (map_ids or ()) if int(map_id) > 0}
-        excluded_names = frozenset(str(name).strip().casefold() for name in excluded_summon_npc_names if str(name).strip())
+        excluded_names = tuple(str(name).strip() for name in excluded_summon_npc_names if str(name).strip())
+        excluded_names_csv = ",".join(excluded_names)
+        wanted_emails = (
+            {str(email or "").strip() for email in only_emails}
+            if only_emails is not None
+            else None
+        )
+
+        def _wanted_models() -> list[int] | None:
+            if model_ids is None:
+                return None
+            raw = model_ids() if callable(model_ids) else model_ids
+            return [int(model_id) for model_id in raw if int(model_id or 0) > 0]
+
+        def _stone_for(email: str) -> int | None:
+            """The stone to send: 0 = receiver's choice, None = this account carries none of the list."""
+            wanted = _wanted_models()
+            if wanted is None:
+                return 0
+            for model_id in wanted:
+                if GLOBAL_CACHE.ShMem.AccountHasInventoryModel(email, model_id):
+                    return model_id
+            return None
 
         def _log(message: str, message_type=PySystem.Console.MessageType.Info) -> None:
             if not log:
@@ -614,8 +646,6 @@ class BottingTreeServicesMixin:
             state["targets"] = []
             state["target_index"] = 0
             state["next_attempt_ms"] = 0.0
-            state["next_probe_ms"] = 0.0
-            state["no_summon_warning_logged"] = False
 
         def _reset_disabled() -> None:
             state["map_id"] = 0
@@ -625,8 +655,7 @@ class BottingTreeServicesMixin:
             state["targets"] = []
             state["target_index"] = 0
             state["next_attempt_ms"] = 0.0
-            state["next_probe_ms"] = 0.0
-            state["no_summon_warning_logged"] = False
+
 
         def _refresh_targets() -> list[tuple[str, str]]:
             from ..Player import Player
@@ -648,6 +677,8 @@ class BottingTreeServicesMixin:
             targets: list[tuple[str, str]] = []
 
             for email in emails:
+                if wanted_emails is not None and email not in wanted_emails:
+                    continue
                 account = GLOBAL_CACHE.ShMem.GetAccountDataFromEmail(email)
 
                 if email == sender_email:
@@ -684,10 +715,9 @@ class BottingTreeServicesMixin:
                 return BehaviorTree.NodeState.RUNNING
             if map_id != int(state["map_id"] or 0):
                 _reset_for_map(map_id)
-                if diagnostics:
-                    _log(
-                        f"Map {map_id}: summon watcher active; first check after {max(0.0, float(initial_grace_ms)) / 1000.0:.1f}s."
-                    )
+                _log(
+                    f"Map {map_id}: summon watcher active; first check after {max(0.0, float(initial_grace_ms)) / 1000.0:.1f}s."
+                )
                 return BehaviorTree.NodeState.RUNNING
 
             player_id = int(Player.GetAgentID() or 0)
@@ -698,31 +728,16 @@ class BottingTreeServicesMixin:
 
             summon_alive = has_active_party_summon(excluded_npc_names=excluded_names)
 
-            # Optional deep probe. Keep disabled during normal runs: agent dumps
-            # are expensive/noisy and provide no value when summon detection works.
-            if diagnostics and (not summon_alive or excluded_names):
-                probe_now_ms = time.monotonic() * 1000.0
-                if probe_now_ms >= float(state.get("next_probe_ms", 0.0) or 0.0):
-                    state["next_probe_ms"] = probe_now_ms + 60000.0
-                    _log(f"Summon detector loaded from: {has_active_party_summon.__code__.co_filename}")
-                    try:
-                        from ..Item import summon_detection_diagnostics
-                        for line in summon_detection_diagnostics(max_agents=10):
-                            _log("[SummonProbe] " + line)
-                    except Exception as exc:
-                        _log("[SummonProbe] diagnostic error: " + repr(exc), PySystem.Console.MessageType.Warning)
-
             if summon_alive:
                 if bool(state["recovering"]):
                     _log("Summoned ally detected; request cycle stopped.", PySystem.Console.MessageType.Success)
-                elif diagnostics and not bool(state["saw_active_summon"]):
-                    _log("Summoned ally observed; replacement monitoring armed.")
+                elif not bool(state["saw_active_summon"]):
+                    _log("Active summoned ally detected; replacement monitoring enabled.",PySystem.Console.MessageType.Success,)
                 state["saw_active_summon"] = True
                 state["recovering"] = False
                 state["targets"] = []
                 state["target_index"] = 0
                 state["next_attempt_ms"] = 0.0
-                state["no_summon_warning_logged"] = False
                 return BehaviorTree.NodeState.RUNNING
 
             now_ms = time.monotonic() * 1000.0
@@ -735,12 +750,12 @@ class BottingTreeServicesMixin:
                 state["target_index"] = 0
                 state["next_attempt_ms"] = now_ms
                 _refresh_targets()
-                # Missing a summon on entry is expected; only warn when one
-                # disappears after being observed. Verbose starts are opt-in.
-                if not initial_missing:
-                    _log("Active summon disappeared; trying a replacement.", PySystem.Console.MessageType.Warning)
-                elif diagnostics:
-                    _log("No summon observed; trying party accounts one by one.")
+                _log(
+                    "No summon observed; trying party accounts one by one."
+                    if initial_missing
+                    else "Active summon disappeared; trying a replacement account by account.",
+                    PySystem.Console.MessageType.Warning,
+                )
 
             if now_ms < float(state["next_attempt_ms"] or 0.0):
                 return BehaviorTree.NodeState.RUNNING
@@ -757,14 +772,10 @@ class BottingTreeServicesMixin:
                 state["target_index"] = 0
                 state["targets"] = _refresh_targets()
                 state["next_attempt_ms"] = now_ms + max(250.0, float(retry_cycle_delay_ms))
-                # Warn only once per missing-summon episode, not on every retry
-                # cycle. Continue retrying with the original schedule.
-                if not bool(state["no_summon_warning_logged"]):
-                    _log(
-                        f"No summoned ally after trying {len(targets)} account(s); retrying silently.",
-                        PySystem.Console.MessageType.Warning,
-                    )
-                    state["no_summon_warning_logged"] = True
+                _log(
+                    f"No summon detected after trying {len(targets)} account(s); retrying in {max(250.0, float(retry_cycle_delay_ms)) / 1000.0:.1f}s.",
+                    PySystem.Console.MessageType.Warning,
+                )
                 return BehaviorTree.NodeState.RUNNING
 
             sender_email = str(Player.GetAccountEmail() or "").strip()
@@ -773,6 +784,22 @@ class BottingTreeServicesMixin:
                 return BehaviorTree.NodeState.RUNNING
 
             receiver_email, label = targets[target_index]
+            stone_model_id = _stone_for(receiver_email)
+            if stone_model_id is None:
+                state["target_index"] = target_index + 1
+                return BehaviorTree.NodeState.RUNNING
+
+            from ..GlobalCache.WhiteboardLocks import claim_consumable_use
+
+            # Every summon shares one lock: one summoning request in the party at a time.
+            if not claim_consumable_use(
+                _SUMMON_LOCK_MODEL_ID,
+                int(GLOBAL_CACHE.Party.GetPartyID() or 0),
+                int(max(250.0, float(attempt_interval_ms))) + 1000,
+            ):
+                state["next_attempt_ms"] = now_ms + max(250.0, float(attempt_interval_ms))
+                return BehaviorTree.NodeState.RUNNING
+
             state["target_index"] = target_index + 1
             state["next_attempt_ms"] = now_ms + max(250.0, float(attempt_interval_ms))
             try:
@@ -780,12 +807,12 @@ class BottingTreeServicesMixin:
                     sender_email,
                     receiver_email,
                     SharedCommandType.UseSummoningStone,
-                    (0.0, 0.0, 0.0, 0.0),
+                    (float(stone_model_id), 0.0, 0.0, 0.0),
+                    (excluded_names_csv, "", "", ""),
                 )
-                if diagnostics:
-                    _log(
-                        f"Asking {label} to try a summoning stone ({target_index + 1}/{len(targets)})."
-                    )
+                _log(
+                    f"Asking {label} to try a summoning stone ({target_index + 1}/{len(targets)})."
+                )
             except Exception as exc:
                 _log(
                     f"Summoning-stone request failed for {label}: {exc}",
@@ -1431,6 +1458,111 @@ class BottingTreeServicesMixin:
             BehaviorTree.ActionNode(
                 name="PartyWipeRecoveryService",
                 action_fn=_tick_party_wipe_service,
+                aftercast_ms=0,
+            )
+        )
+
+    @staticmethod
+    def FightLeashServiceTree(
+        leash: Callable[[], tuple[tuple[float, float], float] | None],
+        slack: float = 150.0,
+        check_interval_ms: float = 1000.0,
+        log: bool = True,
+    ) -> BehaviorTree:
+        """Keep fights on a leash: ``leash()`` gives (spot, radius), or None for no leash.
+
+        Beyond the radius, HeroAI's combat is switched off and the player walks back to the spot,
+        with the planner frozen (``fight_leash_active``) so no route movement pulls the other way.
+        Combat comes back once within radius - slack, so it doesn't flap at the edge. Only combat
+        this service switched off is switched back on. ``leash`` is asked at most every
+        check_interval_ms, so it can follow a moving spot such as an escort.
+        """
+        from ..Map import Map
+        from ..Player import Player
+        from ..routines_src.behaviourtrees_src.movement import BTMovement
+
+        class _LeashState:
+            leash: tuple[tuple[float, float], float] | None = None
+            next_check_ms: float = 0.0
+            combat_off: bool = False
+            move_tree: BehaviorTree | None = None
+            move_spot: tuple[float, float] | None = None
+
+        state = _LeashState()
+
+        def _log(message: str) -> None:
+            if log:
+                PySystem.Console.Log("FightLeash", message, PySystem.Console.MessageType.Info)
+
+        def _stop_moving() -> None:
+            if state.move_tree is not None:
+                state.move_tree.reset()
+            state.move_tree = None
+            state.move_spot = None
+
+        def _release(node: BehaviorTree.Node) -> None:
+            if state.combat_off:
+                node.blackboard["combat_enabled_request"] = True
+                state.combat_off = False
+            _stop_moving()
+            node.blackboard["fight_leash_active"] = False
+
+        def _tick_fight_leash(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+            if not Map.IsExplorable() or Routines.Checks.Player.IsDead():
+                _release(node)
+                return BehaviorTree.NodeState.RUNNING
+
+            now_ms = time.monotonic() * 1000.0
+            if now_ms >= state.next_check_ms:
+                state.leash = leash()
+                state.next_check_ms = now_ms + float(check_interval_ms)
+            current = state.leash
+            if current is None:
+                _release(node)
+                return BehaviorTree.NodeState.RUNNING
+
+            (spot_x, spot_y), radius = current
+            player_x, player_y = Player.GetXY()
+            distance = math.hypot(player_x - spot_x, player_y - spot_y)
+            beyond = distance > radius or (state.combat_off and distance > radius - slack)
+            if not beyond:
+                if state.combat_off:
+                    _log("Back within the leash -- fighting again.")
+                _release(node)
+                return BehaviorTree.NodeState.RUNNING
+
+            if not state.combat_off and bool(node.blackboard.get("combat_enabled", True)):
+                _log(f"{round(distance)} from the leash spot (limit {round(radius)}) -- breaking off the fight and going back.")
+                node.blackboard["combat_enabled_request"] = False
+                state.combat_off = True
+            node.blackboard["fight_leash_active"] = True
+
+            move_spot = state.move_spot
+            if move_spot is not None and math.hypot(move_spot[0] - spot_x, move_spot[1] - spot_y) > 100.0:
+                _stop_moving()  # the spot moved on (an escort): head for where it is now
+            move_tree = state.move_tree
+            if move_tree is None:
+                move_tree = BTMovement.Move(
+                    float(spot_x),
+                    float(spot_y),
+                    tolerance=max(50.0, float(radius) - float(slack) - 50.0),
+                    timeout_ms=30000,
+                    pause_on_combat=False,
+                    log=False,
+                    ignore_destination_obstacles=True,
+                )
+                state.move_tree = move_tree
+                state.move_spot = (float(spot_x), float(spot_y))
+            move_tree.blackboard = node.blackboard
+            result = BehaviorTree.Node._normalize_state(move_tree.tick())
+            if result in (BehaviorTree.NodeState.SUCCESS, BehaviorTree.NodeState.FAILURE):
+                _stop_moving()
+            return BehaviorTree.NodeState.RUNNING
+
+        return BehaviorTree(
+            BehaviorTree.ActionNode(
+                name="FightLeashService",
+                action_fn=_tick_fight_leash,
                 aftercast_ms=0,
             )
         )
