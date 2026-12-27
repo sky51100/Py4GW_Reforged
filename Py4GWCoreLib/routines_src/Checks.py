@@ -1,3 +1,4 @@
+from typing import TYPE_CHECKING, Protocol, cast
 
 from typing import Optional, Tuple
 
@@ -13,6 +14,24 @@ class _RProxy:
 Routines = _RProxy()
 from ..Player import Player
 from ..py4gwcorelib_src.FrameCache import frame_cache
+
+if TYPE_CHECKING:
+    from Py4GWCoreLib.HeroAI.custom_skill_src.skill_types import EnchantmentOrderPolicy
+    from ..py4gwcorelib_src.Timer import ThrottledTimer
+
+class _EnchantmentSkillCatalogLike(Protocol):
+    def GetType(self, skill_id: int) -> tuple[int, str]: ...
+    def GetProfession(self, skill_id: int) -> tuple[int, str]: ...
+
+
+class _EnchantmentSkillbarLike(Protocol):
+    def GetSkillIDBySlot(self, slot: int) -> int: ...
+
+
+class _EnchantmentEffectLike(Protocol):
+    skill_id: int
+    timestamp: int
+
 
 class Checks:
 #region Player
@@ -51,6 +70,51 @@ class Checks:
             from ..GlobalCache import GLOBAL_CACHE
             from ..Agent import Agent
             return Agent.IsKnockedDown(Player.GetAgentID())
+
+        # Movement recency (MsSinceMoved). Updated on each call: a caller checking every frame
+        # or tick keeps it current. A move counts while the agent is moving and its position
+        # changed by more than _MOVE_EPSILON; a jump past _MOVE_RESET (map load, teleport) or a
+        # map change starts over, so nothing counts as "moved" until the player walks again.
+        _MOVE_EPSILON_SQ = 25.0
+        _MOVE_RESET_SQ = 4_000_000.0
+        _move_map: tuple[int, int, int, int] | None = None
+        _move_xy: tuple[float, float] | None = None
+        _moved_at_ms = 0
+
+        @staticmethod
+        def MsSinceMoved() -> int | None:
+            """Milliseconds since the player last moved on this map, or None if not since arriving."""
+            import time
+
+            from ..Agent import Agent
+            from ..Map import Map
+
+            state = Checks.Player
+            agent_id = Player.GetAgentID()
+            if agent_id == 0:
+                return None
+            now = int(time.monotonic() * 1000)
+            map_key = (int(Map.GetMapID() or 0), int(Map.GetRegion()[0] or 0), int(Map.GetDistrict() or 0), int(Map.GetLanguage()[0] or 0))
+            x, y = Agent.GetXY(agent_id)
+            if state._move_xy is None or map_key != state._move_map:
+                state._move_map, state._move_xy, state._moved_at_ms = map_key, (x, y), 0
+                return None
+            dx, dy = x - state._move_xy[0], y - state._move_xy[1]
+            distance_sq = dx * dx + dy * dy
+            if Agent.IsMoving(agent_id):
+                if distance_sq >= state._MOVE_RESET_SQ:
+                    state._move_xy, state._moved_at_ms = (x, y), 0
+                elif distance_sq >= state._MOVE_EPSILON_SQ:
+                    state._move_xy, state._moved_at_ms = (x, y), now
+            else:
+                state._move_xy = (x, y)
+            return None if state._moved_at_ms == 0 else now - state._moved_at_ms
+
+        @staticmethod
+        def MovedWithin(window_ms: int) -> bool:
+            """Whether the player moved on this map within the last window_ms."""
+            elapsed = Checks.Player.MsSinceMoved()
+            return elapsed is not None and elapsed <= int(window_ms)
 
 #region Party
     class Party:
@@ -952,6 +1016,104 @@ class Checks:
 
 #region Skills
     class Skills:
+        @staticmethod
+        def GetNewestEnchantment(agent_id: int, profession: str) -> int | None:
+            """Return the newest live enchantment, or None for unreadable order."""
+            from Py4GWCoreLib import GLOBAL_CACHE
+            try:
+                effects = cast(list[_EnchantmentEffectLike] | None, GLOBAL_CACHE.Effects.GetEffects(agent_id))
+                if effects is None:
+                    return None
+                newest_id = 0
+                newest_timestamp = -1
+                ambiguous = False
+                invalid_timestamp = False
+                get_type = cast(_EnchantmentSkillCatalogLike, GLOBAL_CACHE.Skill).GetType
+                get_profession = cast(_EnchantmentSkillCatalogLike, GLOBAL_CACHE.Skill).GetProfession
+                for effect in effects:
+                    skill_id = int(effect.skill_id)
+                    _, skill_type = get_type(skill_id)
+                    _, effect_profession = get_profession(skill_id)
+                    if skill_type != "Enchantment" or effect_profession != profession:
+                        continue
+                    duration = float(getattr(effect, "duration", 0.0) or 0.0)
+                    elapsed = int(getattr(effect, "time_elapsed", 0) or 0)
+                    if duration > 0.0 and elapsed >= int(duration * 1000.0):
+                        continue
+                    timestamp = int(effect.timestamp)
+                    if timestamp <= 0:
+                        invalid_timestamp = True
+                    elif timestamp > newest_timestamp:
+                        newest_id, newest_timestamp, ambiguous = skill_id, timestamp, False
+                    elif timestamp == newest_timestamp:
+                        ambiguous = True
+                return None if ambiguous or invalid_timestamp else newest_id
+            except (AttributeError, TypeError, ValueError) as exc:
+                Checks.Skills._log_unreadable_enchantment_order(exc)
+                return None
+
+        _enchantment_order_log_timer: "ThrottledTimer | None" = None
+
+        @staticmethod
+        def _log_unreadable_enchantment_order(exc: Exception) -> None:
+            """Report a failed enchantment-order read, at most once every 10 seconds."""
+            from ..Py4GWcorelib import ConsoleLog, Console, ThrottledTimer
+
+            timer = Checks.Skills._enchantment_order_log_timer
+            if timer is not None and not timer.IsExpired():
+                return
+            if timer is None:
+                timer = ThrottledTimer(10000)
+                Checks.Skills._enchantment_order_log_timer = timer
+            timer.Reset()
+            ConsoleLog(
+                "EnchantmentOrder",
+                f"Could not read the enchantment order ({type(exc).__name__}: {exc}); "
+                "skills that need it are held.",
+                Console.MessageType.Warning,
+            )
+
+        @staticmethod
+        def GetEnchantmentOrderState(policy: "EnchantmentOrderPolicy | None") -> tuple[bool, bool, bool]:
+            """Return cast eligibility, recast permission, and OOC permission.
+
+            The configured rule applies only while its feeder skill is equipped.
+            None preserves the existing behavior without reading native state.
+            """
+            if policy is None or policy.effect_skill_id <= 0:
+                return True, False, False
+            from Py4GWCoreLib import GLOBAL_CACHE, Player
+            get_slot = cast(_EnchantmentSkillbarLike, GLOBAL_CACHE.SkillBar).GetSkillIDBySlot
+            equipped = any(
+                get_slot(slot) == policy.effect_skill_id
+                for slot in range(1, 9)
+            )
+            if not equipped:
+                return True, False, False
+            newest = Checks.Skills.GetNewestEnchantment(Player.GetAgentID(), policy.profession)
+            is_newest = newest == policy.effect_skill_id
+            return (
+                not policy.require_newest or is_newest,
+                bool(policy.refresh_when_covered and newest not in (None, 0, policy.effect_skill_id)),
+                bool(policy.allow_ooc_when_newest and is_newest),
+            )
+
+        @staticmethod
+        def IsProjectedOvercastAllowed(agent_id: int, skill_id: int, max_fraction: float) -> bool:
+            """Return whether casting the skill keeps overcast within max_fraction of the full energy bar."""
+            from ..Agent import Agent
+            from ..GlobalCache import GLOBAL_CACHE
+
+            if max_fraction <= 0.0:
+                return True
+            full_energy = float(Agent.GetMaxEnergy(agent_id))
+            if full_energy <= 0.0:
+                return False
+            current = float(Agent.GetOvercast(agent_id))
+            added = float(GLOBAL_CACHE.Skill.Data.GetOvercast(skill_id) or 0.0)
+            return (current + added) / full_energy <= max_fraction
+
+
         @staticmethod
         def HasEnoughEnergy(agent_id, skill_id):
             """

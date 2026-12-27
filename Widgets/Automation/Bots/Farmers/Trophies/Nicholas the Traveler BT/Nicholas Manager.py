@@ -175,7 +175,7 @@ Features:
 • Displays the required starting outpost and Map ID for the selected farm
 • Uses a random district when travelling to the selected farm outpost on initial setup
 • Automatic farming target calculated from the number of accounts that should receive all 5 Gifts
-• Optional travel and exchange route to Nicholas when legacy route data is available
+• Optional travel and exchange route to Nicholas when route data is available
 • Automatic multibox collector conversion for supported indirect Nicholas items
 • MerchantRules is disabled on all active accounts during the current crash-isolation workflow
 • One planner step per route waypoint for precise movement-failure recovery
@@ -183,7 +183,7 @@ Features:
 • Shared setup, resign/reset safety and inventory-query logic instead of duplicated code in every farm
 
 Credits:
-• Farm paths and Nicholas exchange paths: BubbleTea — migrated/adapted from his original AutoIt Nicholas the Traveler scripts
+• Farm paths and Nicholas exchange paths: BubbleTea — migrated/adapted from his original Nicholas the Traveler scripts
 • Py4GW BottingTree manager architecture and multibox integration: Nicholas Farm Manager project
 """
 
@@ -944,7 +944,7 @@ def _draw_config_tab() -> None:
                 "Manual collector conversion required before the Nicholas exchange."
             )
             PyImGui.text(
-                "BubbleTea's AutoIt source does not provide a reliable Yajide route."
+                "No reliable Yajide route is currently available."
             )
 
         PyImGui.text(
@@ -959,24 +959,23 @@ def _draw_config_tab() -> None:
     PyImGui.text("Nicholas exchange")
 
     if farm.exchange_available:
-        PyImGui.text(
-            f"Legacy route: {farm.exchange_source_file}"
-        )
-
-        if farming:
+        if farming or exchanging:
             PyImGui.begin_disabled(True)
 
         if PyImGui.button("Exchange with Nicholas"):
             start_exchange()
 
-        if farming:
+        if farming or exchanging:
             PyImGui.end_disabled()
 
         if exchanging:
+            PyImGui.same_line()
+            if PyImGui.button("Stop Exchange"):
+                ex_tree.Stop()
             PyImGui.text("Exchange route running...")
     else:
         PyImGui.text(
-            "Exchange route unavailable in the legacy AutoIt source."
+            "Exchange route unavailable for this farm."
         )
 
     PyImGui.separator()
@@ -1129,7 +1128,7 @@ def tooltip():
     PyImGui.text_colored("Credits:", title_color.to_tuple_normalized())
     PyImGui.bullet_text(
         "Farm and Nicholas exchange paths: BubbleTea - migrated/adapted "
-        "from his original AutoIt Nicholas the Traveler scripts."
+        "from his original Nicholas the Traveler scripts."
     )
     PyImGui.bullet_text(
         "BottingTree manager and multibox integration: Sky."
@@ -1208,6 +1207,49 @@ def main() -> None:
     )
 
     _draw_alpine_seed_reminder()
+
+
+def bridge_config_get() -> dict[str, object]:
+    """The manager's configuration and what the run has counted so far.
+
+    Read-only on purpose: the bridge reports, the window decides. The combined count is
+    what the party holds of the selected trophy, over the target that farm needs for the
+    configured number of accounts, so a caller can tell progress from a bare number.
+    """
+    farm: FarmDefinition | None
+    try:
+        farm = selected_farm()
+    except Exception:
+        farm = None
+
+    combined = int(_last_total_count)
+    target = int(_target_for_farm(farm)) if farm is not None else 0
+
+    return {
+        'follow_weekly_farm': _follow_weekly_farm(),
+        'selected_farm': str(farm.key) if farm is not None else '',
+        'selected_farm_name': str(farm.name) if farm is not None else '',
+        'selected_farm_week': str(_settings.get('Config', 'SelectedFarmWeek', '') or ''),
+        'gift_accounts': _get_gift_account_count(),
+        'travel_to_guild_hall_after_run': _travel_to_guild_hall(),
+        'exchange_available': bool(getattr(farm, 'exchange_available', False)) if farm is not None else False,
+        'target_count': target,
+        'combined_count': combined,
+        'remaining_count': max(0, target - combined) if target else 0,
+        'account_counts': dict(_last_account_counts),
+        'account_labels': dict(_last_account_labels),
+        'farming': bool(botting_tree is not None and botting_tree.IsStarted()),
+        'exchanging': bool(exchange_tree is not None and exchange_tree.IsStarted()),
+        'farms': [
+            {
+                'key': str(candidate.key),
+                'name': str(candidate.name),
+                'items_for_5_gifts': int(candidate.items_for_5_gifts),
+                'exchange_available': bool(getattr(candidate, 'exchange_available', False)),
+            }
+            for candidate in FARMS
+        ],
+    }
 
 
 if __name__ == "__main__":

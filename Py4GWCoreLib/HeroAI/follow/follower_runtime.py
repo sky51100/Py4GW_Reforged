@@ -15,8 +15,8 @@ from .smart_unstuck import (
     SmartUnstuckState,
     force_front_detour,
     reset_smart_unstuck,
-    update_smart_unstuck,
     try_start_proactive_detour,
+    update_smart_unstuck,
 )
 
 
@@ -134,6 +134,10 @@ def is_follow_recovery_active(cached_data: CacheData, state: FollowExecutionStat
 
     state.recovery_active = True
     state.recovery_detour_attempted = False
+    try:
+        _notify_recovery_console_message("Hey, Wait for me!")
+    except Exception:
+        pass
     return True
 
 
@@ -281,6 +285,7 @@ def execute_follower_follow(
             return BehaviorTree.NodeState.FAILURE
 
     combat_active = bool(cached_data.IsHeadlessCombatPauseActive())
+    # The look-ahead detour is only for plain leader-following outside combat.
     proactive_allowed = (
         follow_z == 0
         and not own_flag_active
@@ -428,10 +433,9 @@ def execute_follower_follow(
         cached_data.follow_throttle_timer.Reset()
         return follow_active_state
 
-    # Reactive SmartUnstuck and recovery have already had priority above.
+    # Stuck detection and recovery have had priority above.
     if (
         proactive_allowed
-        and SMART_UNSTUCK_CFG.proactive_avoidance
         and ActionQueueManager().IsEmpty("ACTION")
         and try_start_proactive_detour(
             state.stuck,

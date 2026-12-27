@@ -25,12 +25,14 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
-import PyItem
+from typing import Any, TypedDict
+
 from collections.abc import Callable, Sequence
 import os
 import time
 import math
+from Py4GWCoreLib.GlobalCache.shared_memory_src.AccountStruct import AccountStruct
+from Py4GWCoreLib.HeroAI.utils import SameMapAsAccount
 from Py4GWCoreLib.Listeners import Listeners
 from Py4GWCoreLib.py4gwcorelib_src.system_settings.name_obfuscation import display_account_name
 import PySystem
@@ -42,45 +44,32 @@ from Py4GWCoreLib import (
     Agent, GLOBAL_CACHE, AgentArray, Map, Party, Player, Routines,
     SharedCommandType, Inventory, ImGui,
 )
-from Py4GWCoreLib.enums import CONSUMABLE_MODELID_TO_EFFECT_NAME
 from Py4GWCoreLib.enums_src.GameData_enums import Range
 from Py4GWCoreLib.enums_src.Model_enums import ModelID
 from Py4GWCoreLib.native_src.internals.types import Vec2f
 from Py4GWCoreLib.py4gwcorelib_src.BehaviorTree import BehaviorTree
+from Py4GWCoreLib.routines_src.behaviourtrees_src.consumables import BTConsumables
 from Py4GWCoreLib.enums_src.Player_enums import PlayerStatus
 from Py4GWCoreLib.routines_src.behaviourtrees_src.constants.lists import (
     CONSET_UPKEEPS,
     CONSUMABLE_UPKEEPS as ALL_CONSUMABLE_UPKEEPS,
 )
-from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared
+from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared, acquire_hero_ai_lease, release_hero_ai_lease
 from Py4GWCoreLib.Pathing import AutoPathing
-from Sources.Sky.DungeonParty import DungeonPartyConfig
+from Py4GWCoreLib.routines_src.behaviourtrees_src.local_avoidance import CircularObstacle
+from Sources.ApoSource.ApoBottingLib.party import PartyHeroPicker
 from Sources.Sky.ConsumableRestockUI import draw_restock_group_grid
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
 from Widgets.System.Messaging import (
-    get_inventory_count, reset_inventory_count,
     get_inventory_state, reset_inventory_state,
 )
 import PyImGui
 
 
-class _ChestCountRequest(TypedDict):
-    email: str
-    key: str
-    model_min: int
-    model_max: int
-    section: str
-    label: str
-
-
 class _ChestSnapshotState(TypedDict):
     started: bool
-    local_email: str
     account_keys: list[str]
-    pending: dict[str, _ChestCountRequest]
-    request_started_at: float
     local_email_wait_started_at: float
-    mirror_count: int
 
 
 class _TorchScanRecord(TypedDict):
@@ -155,7 +144,6 @@ SHARDS_TRAP_ROUTE_HALF_WIDTH = 430.0
 SHARDS_TRAP_HAZARD_RADIUS = 430.0
 SHARDS_TRAP_STEERING_DISTANCE = 500.0
 SHARDS_TRAP_AVOIDANCE_UPDATE_MS = 150.0
-SHARDS_TRAP_NO_DETOUR_RELEASE_MS = 300.0
 
 # Quest / dialogs
 LOST_SOULS_QUEST_ID = 0x324
@@ -239,7 +227,7 @@ _INVENTORY_QUERY_TIMEOUT_MS = 10_000
 # Global scope is intentional: run configuration and multibox statistics are
 # shared by every account using this bot.
 _settings_ini = Settings(f'{INI_PATH}/{INI_FILENAME}', 'global')
-_dungeon_party = DungeonPartyConfig(_settings_ini)
+_dungeon_party = PartyHeroPicker(_settings_ini)
 _settings_loaded = False
 
 _use_hard_mode = True
@@ -260,19 +248,6 @@ _inventory_min_salvage_kits = 2
 _runtime_consumables_enabled = True
 _configured_consumable_upkeeps: tuple[tuple[int, ...], bool] | None = None
 
-# Personal consumables are maintained directly across the real multibox party.
-# Consets keep using the normal ConfigureUpkeep service.
-_PCON_DIRECT_DISPATCH_INTERVAL_MS = 650
-PCON_USAGE_LOG = False  # Set True only for PCon consumption diagnostics.
-_pcon_direct_index = 0
-_pcon_direct_last_dispatch_ms = 0
-_pcon_direct_runtime_logged = False
-_pcon_direct_last_recipient_signature: tuple[str, ...] = ()
-_pcon_direct_morale_remote_index = 0
-_PCON_PARTY_MORALE_TARGET_BY_MODEL = {
-    int(ModelID.Four_Leaf_Clover.value): 100,
-    int(ModelID.Honeycomb.value): 110,
-}
 
 _runtime_looting_enabled = True
 _inventory_status_snapshot: dict[str, dict[str, object]] = {}
@@ -297,6 +272,7 @@ _shrine_recovery_torch_skip_active = False
 _restart_safe_completed_mechanics: set[str] = set()
 _restart_safe_opened_torch_chests: set[str] = set()
 _LEVEL3_BOSS_ROUTE_UNLOCKED_KEY = "level3_boss_route_unlocked"
+_RUN_END_RECORDED_KEY = "run_end_recorded"
 
 # Persistent statistics.
 _statistics_loaded = False
@@ -386,7 +362,7 @@ L1_PATH_AFTER_DOOR = [
 TORCH_MODEL_IDS = (22341, 22342)
 TORCH_BUFF_ID = 2545
 # Temporary diagnostic mode for torch pickup. Disable after testing.
-TORCH_DIAGNOSTICS = True
+TORCH_DIAGNOSTICS = False
 TORCH_PROGRESS_LOGS = False
 SHARDS_MOVEMENT_LOGS = False
 TORCH_DIAGNOSTIC_INTERVAL_MS = 3_000
@@ -446,8 +422,8 @@ L3_MAIN_PATH = [
     Vec2f(198, 8176),
     Vec2f(-4228, 6901),
 ]
-    
-    
+
+
 L3_BRIGANT_ROOM = [
     Vec2f(-4528, 6301),
     Vec2f(-8203, 2775),
@@ -685,7 +661,7 @@ def _allow_conset_pcons_on_current_floor() -> bool:
 
 
 def _enabled_consumable_upkeeps() -> tuple[int, ...]:
-    """Generic Core upkeep services. PCons use the direct dispatcher."""
+    """Generic Core upkeep services. PCons and morale cons are added by _configure_upkeep."""
     if not _runtime_consumables_enabled:
         return ()
     enabled: list[int] = []
@@ -694,314 +670,59 @@ def _enabled_consumable_upkeeps() -> tuple[int, ...]:
     return tuple(dict.fromkeys(enabled))
 
 
-def _pcon_effect_name(model_id: int) -> str:
-    """Resolve the persistent effect used by SharedCommandType.PCon."""
-    model_id = int(model_id)
-    overrides = {
-        int(ModelID.Blue_Rock_Candy.value): "Blue_Rock_Candy_Rush",
-        int(ModelID.Green_Rock_Candy.value): "Green_Rock_Candy_Rush",
-        int(ModelID.Red_Rock_Candy.value): "Red_Rock_Candy_Rush",
-        int(ModelID.Birthday_Cupcake.value): "Birthday_Cupcake_skill",
-        int(ModelID.Bowl_Of_Skalefin_Soup.value): "Skale_Vigor",
-        int(ModelID.Candy_Apple.value): "Candy_Apple_skill",
-        int(ModelID.Candy_Corn.value): "Candy_Corn_skill",
-        int(ModelID.Drake_Kabob.value): "Drake_Skin",
-        int(ModelID.Golden_Egg.value): "Golden_Egg_skill",
-        int(ModelID.Pahnai_Salad.value): "Pahnai_Salad_item_effect",
-        int(ModelID.Slice_Of_Pumpkin_Pie.value): "Pie_Induced_Ecstasy",
-        int(ModelID.War_Supplies.value): "Well_Supplied",
-    }
-    if model_id in overrides:
-        return overrides[model_id]
-    return str(CONSUMABLE_MODELID_TO_EFFECT_NAME.get(model_id, "") or "")
+def _dungeon_consumable_upkeep(model_id: int, is_enabled: Callable[[], bool]) -> BehaviorTree:
+    """Run the library upkeep for one consumable, only where this bot allows consumables.
 
-
-def _pcon_account_map_tuple(account: object) -> tuple[int, int, int, int]:
-    map_obj = getattr(getattr(account, "AgentData", None), "Map", None)
-    return (
-        int(getattr(account, "MapID", 0) or getattr(map_obj, "MapID", 0) or 0),
-        int(getattr(account, "MapRegion", 0) or getattr(map_obj, "Region", 0) or 0),
-        int(getattr(account, "MapDistrict", 0) or getattr(map_obj, "District", 0) or 0),
-        int(getattr(account, "MapLanguage", 0) or getattr(map_obj, "Language", 0) or 0),
-    )
-
-
-def _pcon_account_party_id(account: object) -> int:
-    return int(getattr(getattr(account, "AgentPartyData", None), "PartyID", 0) or 0)
-
-
-def _direct_pcon_party_emails() -> list[str]:
-    local_email = str(Player.GetAccountEmail() or "").strip()
-    if not local_email:
-        return []
-
-    try:
-        local_account = GLOBAL_CACHE.ShMem.GetAccountDataFromEmail(local_email)
-    except Exception:
-        local_account = None
-
-    try:
-        accounts = list(GLOBAL_CACHE.ShMem.GetAllAccountData(sort_results=False) or [])
-    except TypeError:
-        accounts = list(GLOBAL_CACHE.ShMem.GetAllAccountData() or [])
-    except Exception:
-        accounts = []
-
-    local_party_id = _pcon_account_party_id(local_account) if local_account is not None else 0
-    local_map = _pcon_account_map_tuple(local_account) if local_account is not None else None
-
-    result: list[str] = []
-    seen: set[str] = set()
-    for account in accounts:
-        email = str(getattr(account, "AccountEmail", "") or "").strip()
-        if not email or email in seen:
-            continue
-        if bool(getattr(account, "IsHero", False)) or bool(getattr(account, "IsNPC", False)):
-            continue
-
-        account_party_id = _pcon_account_party_id(account)
-        same_party = local_party_id > 0 and account_party_id == local_party_id
-        same_map_fallback = (
-            local_party_id <= 0
-            and local_map is not None
-            and _pcon_account_map_tuple(account) == local_map
-        )
-        if not same_party and not same_map_fallback:
-            continue
-
-        seen.add(email)
-        result.append(email)
-
-    if local_email not in seen:
-        result.append(local_email)
-    return result
-
-
-def _reset_direct_pcon_runtime() -> None:
-    global _pcon_direct_index, _pcon_direct_last_dispatch_ms
-    global _pcon_direct_runtime_logged, _pcon_direct_last_recipient_signature
-    global _pcon_direct_morale_remote_index
-    _pcon_direct_index = 0
-    _pcon_direct_last_dispatch_ms = 0
-    _pcon_direct_runtime_logged = False
-    _pcon_direct_last_recipient_signature = ()
-    _pcon_direct_morale_remote_index = 0
-
-
-def _bot_is_started() -> bool:
-    if botting_tree is None:
-        return False
-    try:
-        fn = getattr(botting_tree, "IsStarted", None)
-        if callable(fn):
-            return bool(fn())
-    except Exception:
-        pass
-    return bool(getattr(botting_tree, "started", False))
-
-
-def _shared_party_min_morale_for_direct_pcons() -> int | None:
-    """Return the lowest valid shared party morale, or None while unavailable."""
-    try:
-        entries = GLOBAL_CACHE.ShMem.GetSharedPartyMorale() or []
-    except Exception:
-        return None
-
-    values: list[int] = []
-    for entry in entries:
-        try:
-            morale = int(entry[1] or 0)
-        except (TypeError, ValueError, IndexError):
-            continue
-        if morale > 0:
-            values.append(morale)
-    return min(values) if values else None
-
-
-def _dispatch_party_morale_pcon(model_id: int, recipients: list[str], sender_email: str) -> None:
-    """Use one party-wide morale PCon when the shared morale is below its target.
-
-    Only one account is allowed to attempt the party-wide item per service pass;
-    this prevents Four-Leaf Clover / Honeycomb from being consumed by several
-    multibox clients at the same time before SharedMemory reflects the new morale.
+    BTConsumables.Upkeep owns the use decision, the effect and party-morale
+    checks and which party accounts are asked; this bot only decides whether
+    and where it runs.
     """
-    global _pcon_direct_morale_remote_index
+    service = BTConsumables.Upkeep(int(model_id))
 
-    target_morale = _PCON_PARTY_MORALE_TARGET_BY_MODEL.get(int(model_id))
-    if target_morale is None:
-        return
+    def _tick(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+        if is_enabled() and _consumables_allowed():
+            service.blackboard = node.blackboard
+            if service.tick() != BehaviorTree.NodeState.RUNNING:
+                service.reset()
+        return BehaviorTree.NodeState.RUNNING
 
-    party_min_morale = _shared_party_min_morale_for_direct_pcons()
-    if party_min_morale is None or party_min_morale >= int(target_morale):
-        return
-
-    local_agent_id = int(Player.GetAgentID() or 0)
-    local_is_dead = bool(local_agent_id and Agent.IsDead(local_agent_id))
-    if (
-        not local_is_dead
-        and GLOBAL_CACHE.Inventory.GetModelCount(int(model_id)) > 0
-    ):
-        item_id = int(GLOBAL_CACHE.Item.GetItemIdFromModelID(int(model_id)) or 0)
-        if item_id > 0:
-            GLOBAL_CACHE.Inventory.UseItem(item_id)
-            if PCON_USAGE_LOG:
-                PySystem.Console.Log(
-                    MODULE_NAME,
-                    (
-                        f"[PCons] Party morale use: model={int(model_id)}, "
-                        f"morale={party_min_morale} -> target={int(target_morale)}."
-                    ),
-                    PySystem.Console.MessageType.Info,
-                )
-            return
-
-    remote_recipients = [
-        email for email in recipients
-        if email and email != sender_email
-    ]
-    if not remote_recipients:
-        return
-
-    # If the leader cannot consume it (dead/missing item), rotate the single
-    # remote attempt so another account gets a chance on the next service pass.
-    receiver_email = remote_recipients[
-        _pcon_direct_morale_remote_index % len(remote_recipients)
-    ]
-    _pcon_direct_morale_remote_index = (
-        _pcon_direct_morale_remote_index + 1
-    ) % max(1, len(remote_recipients))
-
-    try:
-        GLOBAL_CACHE.ShMem.SendMessage(
-            sender_email,
-            receiver_email,
-            SharedCommandType.PCon,
-            (int(model_id), 0, 0, 0),
-        )
-    except Exception:
-        return
-
-
-def _tick_direct_pcon_upkeep() -> None:
-    """Maintain persistent PCons plus party-wide morale consumables directly."""
-    global _pcon_direct_index, _pcon_direct_last_dispatch_ms
-    global _pcon_direct_runtime_logged, _pcon_direct_last_recipient_signature
-
-    if not _bot_is_started() or not _runtime_consumables_enabled or not (_activate_pcons or _activate_morale_cons):
-        if _pcon_direct_runtime_logged or _pcon_direct_last_dispatch_ms:
-            _reset_direct_pcon_runtime()
-        return
-
-    try:
-        if not Map.IsMapReady() or not Map.IsExplorable():
-            return
-        if int(Map.GetMapID() or 0) not in (SOO_LEVEL_1, SOO_LEVEL_2, SOO_LEVEL_3):
-            return
-    except Exception:
-        return
-
-    # Lowcost applies only to consets and personal PCons. Morale consumables
-    # retain their own separate Config switch on every dungeon level.
-    pcons_enabled_here = _activate_pcons and _allow_conset_pcons_on_current_floor()
-    enabled_models = ((PCON_UPKEEPS if pcons_enabled_here else ()) +
-                      (MORALE_CON_MODEL_IDS if _activate_morale_cons else ()))
-    if not enabled_models:
-        if _pcon_direct_runtime_logged or _pcon_direct_last_dispatch_ms:
-            _reset_direct_pcon_runtime()
-        return
-
-    now_ms = int(time.monotonic() * 1000.0)
-    if now_ms - int(_pcon_direct_last_dispatch_ms) < _PCON_DIRECT_DISPATCH_INTERVAL_MS:
-        return
-    _pcon_direct_last_dispatch_ms = now_ms
-
-    recipients = _direct_pcon_party_emails()
-    if not recipients:
-        return
-
-    recipient_signature = tuple(sorted(recipients))
-    if not _pcon_direct_runtime_logged or recipient_signature != _pcon_direct_last_recipient_signature:
-        _pcon_direct_runtime_logged = True
-        _pcon_direct_last_recipient_signature = recipient_signature
-        PySystem.Console.Log(
-            MODULE_NAME,
-            f"[Consumables] Direct multibox upkeep: pcons={len(PCON_UPKEEPS) if pcons_enabled_here else 0}, "
-            f"morale_cons={len(MORALE_CON_MODEL_IDS) if _activate_morale_cons else 0}, accounts={len(recipients)}.",
-            PySystem.Console.MessageType.Info,
-        )
-
-    model_id = int(enabled_models[_pcon_direct_index % len(enabled_models)])
-    _pcon_direct_index = (_pcon_direct_index + 1) % len(enabled_models)
-
-    sender_email = str(Player.GetAccountEmail() or "").strip()
-    if not sender_email:
-        return
-
-    # Four-Leaf Clover and Honeycomb are morale consumables, not persistent
-    # effects.  They are driven by the same party-morale thresholds used by
-    # Messaging.UsePcon: Clover <100, Honeycomb <110.
-    if model_id in _PCON_PARTY_MORALE_TARGET_BY_MODEL:
-        _dispatch_party_morale_pcon(model_id, recipients, sender_email)
-        return
-
-    effect_name = _pcon_effect_name(model_id)
-    effect_id = int(GLOBAL_CACHE.Skill.GetID(effect_name) or 0) if effect_name else 0
-    if effect_id <= 0:
-        return
-
-    local_agent_id = int(Player.GetAgentID() or 0)
-    local_is_dead = bool(local_agent_id and Agent.IsDead(local_agent_id))
-    local_has_effect = bool(
-        local_agent_id and GLOBAL_CACHE.Effects.HasEffect(local_agent_id, effect_id)
+    return BehaviorTree(
+        BehaviorTree.ActionNode(name=f"DungeonConsumableUpkeep({int(model_id)})", action_fn=_tick)
     )
-    if (
-        not local_is_dead
-        and not local_has_effect
-        and GLOBAL_CACHE.Inventory.GetModelCount(model_id) > 0
-    ):
-        item_id = int(GLOBAL_CACHE.Item.GetItemIdFromModelID(model_id) or 0)
-        if item_id > 0:
-            GLOBAL_CACHE.Inventory.UseItem(item_id)
-            if PCON_USAGE_LOG:
-                PySystem.Console.Log(
-                    MODULE_NAME,
-                    f"[PCons] Local use: model={model_id}, effect={effect_id} ({effect_name}).",
-                    PySystem.Console.MessageType.Info,
-                )
 
-    # Persistent effects are personal: every remote client receives the same
-    # request and Messaging.UsePcon checks its own effect/inventory before use.
-    params = (model_id, effect_id, 0, 0)
-    for receiver_email in recipients:
-        if not receiver_email or receiver_email == sender_email:
-            continue
-        try:
-            GLOBAL_CACHE.ShMem.SendMessage(
-                sender_email,
-                receiver_email,
-                SharedCommandType.PCon,
-                params,
-            )
-        except Exception:
-            continue
+
+def _configure_upkeep(tree: BottingTree, **upkeep_options: Any) -> None:
+    """Apply the library upkeep configuration, then add the PCon services."""
+    tree.Config.ConfigureUpkeep(**upkeep_options)
+    for model_id in PCON_UPKEEPS:
+        tree.AddUpkeepTree(
+            f"DungeonPcon{model_id}",
+            lambda model_id=model_id: _dungeon_consumable_upkeep(
+                model_id,
+                # Lowcost floors skip personal PCons; morale cons are not affected.
+                lambda: _activate_pcons and _allow_conset_pcons_on_current_floor(),
+            ),
+        )
+    for model_id in MORALE_CON_MODEL_IDS:
+        tree.AddUpkeepTree(
+            f"DungeonMoraleCon{model_id}",
+            lambda model_id=model_id: _dungeon_consumable_upkeep(model_id, lambda: _activate_morale_cons),
+        )
+
 
 def _configure_runtime_upkeeps(*, consumables_enabled: bool | None = None, looting_enabled: bool | None = None) -> None:
     global _runtime_consumables_enabled, _runtime_looting_enabled, _configured_consumable_upkeeps
 
-    previous_runtime_enabled = _runtime_consumables_enabled
     if consumables_enabled is not None:
         _runtime_consumables_enabled = bool(consumables_enabled)
     if looting_enabled is not None:
         _runtime_looting_enabled = bool(looting_enabled)
 
-    if previous_runtime_enabled != _runtime_consumables_enabled:
-        _reset_direct_pcon_runtime()
-
     if botting_tree is None:
         return
 
     enabled_consumables = _enabled_consumable_upkeeps()
-    botting_tree.Config.ConfigureUpkeep(
+    _configure_upkeep(botting_tree,
         looting_enabled=_runtime_looting_enabled,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=enabled_consumables,
@@ -1087,7 +808,6 @@ def _draw_run_config() -> None:
         _run_lowcost = value
         changed = True
         upkeep_changed = True
-        _reset_direct_pcon_runtime()
     PyImGui.text_wrapped(
         'When enabled, consets and personal PCons are used only on Level 3. '
         'Their normal activation switches still apply. Restock, morale '
@@ -1129,7 +849,6 @@ def _draw_run_config() -> None:
     value = PyImGui.checkbox('Activate / maintain pcons', _activate_pcons)
     if value != _activate_pcons:
         _activate_pcons = value
-        _reset_direct_pcon_runtime()
         changed = True
 
     PyImGui.separator()
@@ -1142,7 +861,6 @@ def _draw_run_config() -> None:
     value = PyImGui.checkbox('Activate / maintain morale cons', _activate_morale_cons)
     if value != _activate_morale_cons:
         _activate_morale_cons = value
-        _reset_direct_pcon_runtime()
         changed = True
     PyImGui.text_wrapped('Four-Leaf Clover below 100 morale; Honeycomb below 110. Independent of personal PCons.')
 
@@ -1378,12 +1096,6 @@ def _shared_account_label(account: object) -> str:
     character_name = str(getattr(agent_data, "CharacterName", "") or "").strip()
     fallback = str(getattr(account, "AccountEmail", "") or "Unknown account")
     return display_account_name(character_name, fallback)
-
-
-def _shared_account_map_id(account: object) -> int:
-    agent_data = getattr(account, "AgentData", None)
-    map_data = getattr(agent_data, "Map", None)
-    return int(getattr(map_data, "MapID", 0) or 0)
 
 
 def _shared_account_map_instance(account: object) -> tuple[int, int, int, int]:
@@ -1803,7 +1515,11 @@ def _inventory_is_healthy_node(name: str, *, log_success: bool=True) -> Behavior
 
 def _all_accounts_on_map(map_id: int) -> bool:
     accounts = _inventory_accounts()
-    return bool(accounts) and all((_shared_account_map_id(account) == int(map_id) for account in accounts))
+    return (
+        int(Map.GetMapID() or 0) == int(map_id)
+        and bool(accounts)
+        and all(isinstance(account, AccountStruct) and SameMapAsAccount(account) for account in accounts)
+    )
 
 
 def _all_accounts_on_map_instance(map_id: int, region: int, district: int, language: int) -> bool:
@@ -1940,7 +1656,7 @@ def _return_all_accounts_to_vlox(attempt_key: str) -> BehaviorTree:
     )
 
 
-def _restore_local_auto_inventory_after_merchant() -> BehaviorTree:
+def _restore_local_auto_inventory_after_merchant(_attempt_key: str) -> BehaviorTree:
     return _set_local_auto_inventory_handler(True)
 
 
@@ -1984,12 +1700,12 @@ def _run_merchant_rules(attempt_key: str) -> BehaviorTree:
             children=[
                 BT.Sequence(
                     name="MerchantRules Completed",
-                    children=[execute, _restore_local_auto_inventory_after_merchant()],
+                    children=[execute, _restore_local_auto_inventory_after_merchant(attempt_key)],
                 ),
                 BT.Sequence(
                     name="Restore Local Auto Inventory Handler After MerchantRules Failure",
                     children=[
-                        _restore_local_auto_inventory_after_merchant(),
+                        _restore_local_auto_inventory_after_merchant(f"{attempt_key}_failure"),
                         BehaviorTree(
                             BehaviorTree.FailerNode(name="Propagate MerchantRules Failure")
                         ),
@@ -2005,7 +1721,7 @@ def _inventory_maintenance_attempt(attempt_number: int) -> BehaviorTree:
     """Run one MerchantRules attempt while staying in Vlox's Falls.
 
     MerchantRules stays disabled outside the actual maintenance window. Any
-    failure restores the local auto inventory handler and disables MerchantRules before retrying.
+    failure restores local automatic inventory handling and disables MerchantRules before retrying.
     """
     attempt_key = f"inventory_attempt_{attempt_number}"
 
@@ -2046,7 +1762,7 @@ def _inventory_maintenance_attempt(attempt_number: int) -> BehaviorTree:
     cleanup_failure = BT.Sequence(
         name=f"Inventory Maintenance Attempt {attempt_number} - Cleanup Failure",
         children=[
-            _restore_local_auto_inventory_after_merchant(),
+            _restore_local_auto_inventory_after_merchant(f"{attempt_key}_cleanup"),
             _send_widget_state(
                 MERCHANT_RULES_WIDGET_NAME,
                 enabled=False,
@@ -2272,6 +1988,10 @@ def _record_run_end_node() -> BehaviorTree:
         global _current_l2_time, _current_l3_time
         global _t_run_start, _t_l2_start, _t_l3_start
 
+        # Shrine recovery can replay the Fendi checkpoint after the boss dies.
+        if _RUN_END_RECORDED_KEY in _restart_safe_completed_mechanics:
+            return
+
         now = time.monotonic()
         timings_valid = _t_run_start > 0.0 and _t_l2_start > _t_run_start and (_t_l3_start > _t_l2_start)
 
@@ -2309,6 +2029,7 @@ def _record_run_end_node() -> BehaviorTree:
         _t_run_start = 0.0
         _t_l2_start = 0.0
         _t_l3_start = 0.0
+        _restart_safe_completed_mechanics.add(_RUN_END_RECORDED_KEY)
         _save_statistics()
 
     return _statistics_action_node('Record Successful Run', _record)
@@ -2326,70 +2047,25 @@ def _inventory_count(model_id_min: int, model_id_max: int) -> int:
     return sum((int(GLOBAL_CACHE.Inventory.GetModelCount(model_id)) for model_id in range(int(model_id_min), int(model_id_max) + 1)))
 
 
-def _shared_inventory_count(
-    account: object,
-    model_id_min: int,
-    model_id_max: int,
-) -> int | None:
-    """Read an item count from the shared-memory inventory mirror.
-
-    InventoryQuery remains the fallback until the mirror becomes available.
-    """
-    inventory_bags = getattr(account, "InventoryBags", None)
-    if inventory_bags is None:
-        return None
-
-    try:
-        bags = list(inventory_bags.iter_bags())
-    except Exception:
-        return None
-
-    # No published bag structures means the mirror is not ready. Once bag
-    # structures exist, an empty count is a valid zero.
-    if not bags:
-        return None
-
-    minimum = int(model_id_min)
-    maximum = int(model_id_max)
-    total = 0
-    saw_slots_container = False
-
-    try:
-        for bag in bags:
-            slots = getattr(bag, "Slots", None)
-            if slots is None:
-                continue
-            saw_slots_container = True
-            for slot in slots:
-                model_id = int(getattr(slot, "ModelID", 0) or 0)
-                if minimum <= model_id <= maximum:
-                    total += max(0, int(getattr(slot, "Quantity", 0) or 0))
-    except Exception:
-        return None
-
-    return total if saw_slots_container else None
+def _account_inventory_count(email: str, model_id_min: int, model_id_max: int) -> int:
+    return sum(
+        GLOBAL_CACHE.ShMem.GetAccountInventoryModelCount(email, model_id)
+        for model_id in range(int(model_id_min), int(model_id_max) + 1)
+    )
 
 
 def _inventory_statistics_node(*, after_chest: bool) -> BehaviorTree:
     node_name = 'Record Drops After Final Chest' if after_chest else 'Snapshot Inventories At Dungeon Entry'
     state: _ChestSnapshotState = {
         'started': False,
-        'local_email': '',
         'account_keys': [],
-        'pending': {},
-        'request_started_at': 0.0,
         'local_email_wait_started_at': 0.0,
-        'mirror_count': 0,
     }
 
     def _reset() -> None:
         state['started'] = False
-        state['local_email'] = ''
         state['account_keys'] = []
-        state['pending'] = {}
-        state['request_started_at'] = 0.0
         state['local_email_wait_started_at'] = 0.0
-        state['mirror_count'] = 0
 
     def _start() -> bool:
         _load_statistics()
@@ -2415,8 +2091,6 @@ def _inventory_statistics_node(*, after_chest: bool) -> BehaviorTree:
         )
 
         account_keys = [local_key]
-        pending: dict[str, _ChestCountRequest] = {}
-        mirror_count = 0
 
         for account in _shared_accounts():
             email = str(getattr(account, 'AccountEmail', '') or '').strip()
@@ -2427,65 +2101,16 @@ def _inventory_statistics_node(*, after_chest: bool) -> BehaviorTree:
             if key not in account_keys:
                 account_keys.append(key)
 
-            requests = (
-                ('BDS', BDS_MODEL_ID_MIN, BDS_MODEL_ID_MAX, bds_section),
-                ('Glacial Blades', GB_MODEL_ID, GB_MODEL_ID, gb_section),
-            )
-
-            for label, model_min, model_max, section in requests:
-                mirrored_count = _shared_inventory_count(
-                    account, int(model_min), int(model_max)
-                )
-
-                if mirrored_count is not None:
-                    _settings_ini.set(section, key, int(mirrored_count))
-                    mirror_count += 1
-                    continue
-
-                # Mirror unavailable: dispatch the fallback immediately. Every
-                # missing BDS/GB request is sent together and shares one timeout.
-                reset_inventory_count(email, int(model_min), int(model_max))
-                _settings_ini.set(section, key, -1)
-                GLOBAL_CACHE.ShMem.SendMessage(
-                    local_email,
-                    email,
-                    SharedCommandType.InventoryQuery,
-                    (float(model_min), float(model_max), 0.0, 0.0),
-                    ('report_inventory_count',),
-                )
-
-                pending_key = f'{email}|{int(model_min)}|{int(model_max)}'
-                pending[pending_key] = {
-                    'email': email,
-                    'key': key,
-                    'model_min': int(model_min),
-                    'model_max': int(model_max),
-                    'section': section,
-                    'label': label,
-                }
+            _settings_ini.set(bds_section, key, _account_inventory_count(email, BDS_MODEL_ID_MIN, BDS_MODEL_ID_MAX))
+            _settings_ini.set(gb_section, key, _account_inventory_count(email, GB_MODEL_ID, GB_MODEL_ID))
 
         for key in account_keys:
             _bds_drops.setdefault(key, 0)
             _gb_drops.setdefault(key, 0)
 
         state['started'] = True
-        state['local_email'] = local_email
         state['account_keys'] = account_keys
-        state['pending'] = pending
-        state['mirror_count'] = mirror_count
-        state['request_started_at'] = time.monotonic() if pending else 0.0
         state['local_email_wait_started_at'] = 0.0
-
-        if pending:
-            PySystem.Console.Log(
-                MODULE_NAME,
-                (
-                    f'[Statistics] Inventory snapshot: {mirror_count} mirrored value(s) read directly; '
-                    f'{len(pending)} InventoryQuery fallback request(s) sent in parallel.'
-                ),
-                PySystem.Console.MessageType.Info,
-            )
-
         return True
 
     def _finish() -> None:
@@ -2545,43 +2170,6 @@ def _inventory_statistics_node(*, after_chest: bool) -> BehaviorTree:
                     )
                     _reset()
                     return BehaviorTree.NodeState.SUCCESS
-
-            pending: dict[str, _ChestCountRequest] = state['pending']
-
-            for pending_key in list(pending):
-                request = pending[pending_key]
-                email = str(request['email'])
-                model_min = int(request['model_min'])
-                model_max = int(request['model_max'])
-                count = int(get_inventory_count(email, model_min, model_max))
-
-                if count < 0:
-                    continue
-
-                _settings_ini.set(
-                    str(request['section']),
-                    str(request['key']),
-                    count,
-                )
-                pending.pop(pending_key, None)
-
-            if pending:
-                elapsed_ms = (
-                    time.monotonic() - float(state['request_started_at'] or 0.0)
-                ) * 1000.0
-                if elapsed_ms < _INVENTORY_QUERY_TIMEOUT_MS:
-                    return BehaviorTree.NodeState.RUNNING
-
-                for pending_key, request in list(pending.items()):
-                    PySystem.Console.Log(
-                        MODULE_NAME,
-                        (
-                            f"[Statistics] {request['label']} inventory fallback timed out on "
-                            f"{_account_label(str(request['key']))}."
-                        ),
-                        PySystem.Console.MessageType.Warning,
-                    )
-                    pending.pop(pending_key, None)
 
             _finish()
             _reset()
@@ -3320,24 +2908,6 @@ def _enemy_in_torch_combat_range(radius: float = TORCH_COMBAT_TRIGGER_RADIUS) ->
 # region 11 | Shards-only trap detection and path geometry
 
 
-def _shards_trap_destination_xy(destination) -> tuple[float, float] | None:
-    """Resolve a single destination from a point or path accepted by BT.Move."""
-    try:
-        if hasattr(destination, "x") and hasattr(destination, "y"):
-            return float(destination.x), float(destination.y)
-        if isinstance(destination, Sequence) and not isinstance(destination, (str, bytes)):
-            values = list(destination)
-            if not values:
-                return None
-            if len(values) >= 2 and isinstance(values[0], (int, float)) and isinstance(values[1], (int, float)):
-                return float(values[0]), float(values[1])
-            return _shards_trap_destination_xy(values[-1])
-    except Exception:
-        return None
-    return None
-
-
-
 def _shards_known_traps(*, active_only: bool = False) -> list[dict]:
     """Return confirmed Shards traps on the current map."""
     try:
@@ -3624,254 +3194,28 @@ def _shards_trap_segment_walkable(start: tuple[float, float], end: tuple[float, 
 # region 12 | Trap-aware movement and combat BT decorators
 
 
-class _ShardsTrapAvoidNode(BehaviorTree.Node):
-    """Locally bypass confirmed active Shards traps without pausing the BottingTree."""
+def _shards_active_trap_circles() -> list[CircularObstacle]:
+    """Active Shards traps as hazard circles for BT movement avoidance.
 
-    def __init__(self, child: BehaviorTree | BehaviorTree.Node, destination, *, name: str) -> None:
-        super().__init__(name=name, node_type="ShardsTrapAvoid", node_category="decorator")
-        self.child = self._coerce_node(child)
-        self.destination_xy = _shards_trap_destination_xy(destination)
-        self._committed: dict | None = None
-        self._side = 0
-        self._last_target: tuple[float, float] | None = None
-        self._last_eval_ms = 0.0
-        self._last_command_ms = 0.0
-        self._waiting_without_detour = False
-        self._inactive_since_ms = 0.0
-
-    def get_children(self) -> list[BehaviorTree.Node]:
-        return [self.child]
-
-    def reset(self) -> None:
-        super().reset()
-        self.child.reset()
-        self._committed = None
-        self._side = 0
-        self._last_target = None
-        self._last_eval_ms = 0.0
-        self._last_command_ms = 0.0
-        self._waiting_without_detour = False
-        self._inactive_since_ms = 0.0
-
-    @staticmethod
-    def _stop_local_player() -> None:
-        try:
-            px, py = Player.GetXY()
-            Player.Move(float(px), float(py))
-        except Exception as exc:
-            _shards_flame_warning("local-stop", f"[TrapAvoid] Could not stop local movement: {exc}")
-
-    def _route_target(self) -> tuple[float, float] | None:
-        """Prefer the wrapped Move's live waypoint when it is available."""
-        try:
-            blackboard = self.blackboard if isinstance(self.blackboard, dict) else {}
-            waypoint = blackboard.get("move_current_waypoint")
-            if isinstance(waypoint, Sequence) and len(waypoint) >= 2:
-                return float(waypoint[0]), float(waypoint[1])
-        except Exception:
-            pass
-        return self.destination_xy
-
-    def _clear_committed(self) -> None:
-        self._committed = None
-        self._side = 0
-        self._last_target = None
-        self._last_eval_ms = 0.0
-        self._last_command_ms = 0.0
-        self._waiting_without_detour = False
-        self._inactive_since_ms = 0.0
-
-    def _tick_impl(self) -> BehaviorTree.NodeState:
-        # Combat movement owns itself. Do not inject trap steering while the
-        # party is fighting, otherwise this decorator can fight HeroAI/Vanquish.
-        try:
-            if Routines.Checks.Agents.InDanger():
-                # A forced-wait trap must win over the combat short-circuit.
-                # Preserve the latch while ON, even if a combat target moves.
-                if self._committed is not None and _shards_trap_requires_forced_pause(self._committed):
-                    aid = int(self._committed["agent_id"])
-                    agent = Agent.GetAgentByID(aid)
-                    if agent is not None and (int(getattr(agent, "name_properties", 0) or 0) & SHARDS_TRAP_ACTIVE_BIT):
-                        self._stop_local_player()
-                        return BehaviorTree.NodeState.RUNNING
-                forced_blocker = _shards_route_blocker(self._route_target(), active_only=True)
-                if forced_blocker is None or not _shards_trap_requires_forced_pause(forced_blocker):
-                    if self._committed is not None:
-                        self._clear_committed()
-                        self.child.reset()
-                    self.child.blackboard = self.blackboard
-                    return self.child.tick()
-        except Exception:
-            pass
-
-        route_target = self._route_target()
-        if route_target is None:
-            self.child.blackboard = self.blackboard
-            return self.child.tick()
-
-        # Start a bypass only when a CONFIRMED Shards trap is currently active.
-        if self._committed is None:
-            blocker = _shards_route_blocker(route_target, active_only=True)
-            if blocker is None:
-                self.child.blackboard = self.blackboard
-                return self.child.tick()
-
-            self._committed = blocker
-            self._side = 0
-            self._last_target = None
-            self._last_eval_ms = 0.0
-            self._last_command_ms = 0.0
-            self._waiting_without_detour = False
-            self._inactive_since_ms = 0.0
-
-            # Stop the wrapped movement once. From here until the trap is passed,
-            # only this decorator issues local movement commands.
-            self.child.reset()
-            if _shards_trap_requires_forced_pause(blocker):
-                action_text = "Forced-pause trap; waiting for OFF."
-            else:
-                action_text = "Starting trap-centred bypass."
-            PySystem.Console.Log(
-                MODULE_NAME,
-                f"[TrapAvoid] Active trap GID={blocker['gadget_id']} AID={blocker['agent_id']} "
-                f"intersects the planned path ({blocker['distance']:.0f}u away, offset={blocker['route_offset']:.0f}u). {action_text}",
-                PySystem.Console.MessageType.Warning,
-            )
-
-        committed = self._committed
-        if committed is None:
-            self.child.blackboard = self.blackboard
-            return self.child.tick()
-
-        # If the hazardous cycle switches OFF, release immediately.  The whole
-        # point of the bypass is to avoid losing time waiting when a safe route
-        # is available, not to force completion of a detour that is no longer
-        # needed.
-        active_now = False
-        try:
-            agent = Agent.GetAgentByID(int(committed["agent_id"]))
-            properties = int(getattr(agent, "name_properties", 0) or 0) if agent is not None else 0
-            active_now = bool(properties & SHARDS_TRAP_ACTIVE_BIT)
-        except Exception:
-            active_now = False
-
-        if not active_now:
-            gid = int(committed["gadget_id"])
-            PySystem.Console.Log(
-                MODULE_NAME,
-                f"[TrapAvoid] Trap GID={gid} is OFF; resuming the original route immediately.",
-                PySystem.Console.MessageType.Info,
-            )
-            self._clear_committed()
-            self.child.blackboard = self.blackboard
-            return self.child.tick()
-
-        # Forced-wait hazards never use the geometric bypass-complete exit.
-        # A moving enemy or target can change the trajectory without turning OFF.
-        if _shards_trap_requires_forced_pause(committed):
-            gid = int(committed.get("gadget_id", 0) or 0)
-            if not self._waiting_without_detour:
-                PySystem.Console.Log(
-                    MODULE_NAME,
-                    f"[TrapAvoid] GID={gid} is configured for forced pause on this map; waiting for OFF.",
-                    PySystem.Console.MessageType.Warning,
-                )
-            self._waiting_without_detour = True
-            self._inactive_since_ms = 0.0
-            self._stop_local_player()
-            return BehaviorTree.NodeState.RUNNING
-
-        if not _shards_trap_still_blocks(
-            (float(committed["x"]), float(committed["y"])),
-            route_target,
-        ):
-            gid = int(committed["gadget_id"])
-            PySystem.Console.Log(
-                MODULE_NAME,
-                f"[TrapAvoid] 500u bypass complete for GID={gid}; resuming the original route.",
-                PySystem.Console.MessageType.Success,
-            )
-            self._clear_committed()
-            self.child.blackboard = self.blackboard
-            return self.child.tick()
-
-        now_ms = time.monotonic() * 1000.0
-        if now_ms - self._last_eval_ms < SHARDS_TRAP_AVOIDANCE_UPDATE_MS:
-            return BehaviorTree.NodeState.RUNNING
-        self._last_eval_ms = now_ms
-
-        try:
-            current = Player.GetXY()
-            current_pos = (float(current[0]), float(current[1]))
-        except Exception:
-            return BehaviorTree.NodeState.RUNNING
-
-        gid = int(committed.get("gadget_id", 0) or 0)
-        bypass = _shards_trap_centered_bypass_target(
-            current_pos,
-            route_target,
-            committed,
-            preferred_side=self._side,
+    Move goes around them, or waits while no way around exists; traps that
+    must be waited out on this map are never gone around.
+    """
+    return [
+        CircularObstacle(
+            agent_id=int(trap["agent_id"]),
+            position=(float(trap["x"]), float(trap["y"])),
+            radius=SHARDS_TRAP_HAZARD_RADIUS,
+            hazard=True,
+            detour=not _shards_trap_requires_forced_pause(trap),
         )
-
-        if bypass is not None:
-            target, side, clearance = bypass
-            changed = self._last_target is None or (
-                (target[0] - self._last_target[0]) ** 2
-                + (target[1] - self._last_target[1]) ** 2
-            ) >= 40.0 ** 2
-            command_due = now_ms - self._last_command_ms >= SHARDS_TRAP_AVOIDANCE_UPDATE_MS
-            if changed or command_due:
-                Player.Move(target[0], target[1])
-                self._last_target = target
-                self._last_command_ms = now_ms
-
-            if self._waiting_without_detour:
-                PySystem.Console.Log(
-                    MODULE_NAME,
-                    f"[TrapAvoid] Walkable trap-centred detour recovered for GID={committed['gadget_id']}.",
-                    PySystem.Console.MessageType.Info,
-                )
-            if self._side != int(side) or self._waiting_without_detour:
-                side_name = "left" if int(side) > 0 else "right"
-                PySystem.Console.Log(
-                    MODULE_NAME,
-                    f"[TrapAvoid] Path intersects GID={committed['gadget_id']} "
-                    f"(offset={float(committed.get('route_offset', 0.0)):.0f}u); "
-                    f"bypassing {side_name} at 500u around trap centre via "
-                    f"({target[0]:.0f}, {target[1]:.0f}), approach clearance={clearance:.0f}u.",
-                    PySystem.Console.MessageType.Info,
-                )
-            self._side = int(side)
-            self._waiting_without_detour = False
-            self._inactive_since_ms = 0.0
-            return BehaviorTree.NodeState.RUNNING
-
-        # Narrow corridor / no navmesh-safe lateral point. Only here do we wait.
-        if not self._waiting_without_detour:
-            PySystem.Console.Log(
-                MODULE_NAME,
-                f"[TrapAvoid] No safe 500u bypass around GID={committed['gadget_id']}; waiting for OFF.",
-                PySystem.Console.MessageType.Warning,
-            )
-        self._waiting_without_detour = True
-        self._inactive_since_ms = 0.0
-        self._stop_local_player()
-        return BehaviorTree.NodeState.RUNNING
-
-
-def ShardsTrapGuard(destination, child: BehaviorTree | BehaviorTree.Node, *, name: str = "Shards Trap Guard") -> BehaviorTree:
-    return BehaviorTree(_ShardsTrapAvoidNode(child, destination, name=name))
+        for trap in _shards_known_traps(active_only=True)
+    ]
 
 
 def ShardsTrapMove(pos, **kwargs) -> BehaviorTree:
-    """Shards-local BT.Move wrapper with dynamic trap bypass."""
+    """BT.Move that keeps out of active Shards traps."""
     kwargs.setdefault("log", SHARDS_MOVEMENT_LOGS)
-    return ShardsTrapGuard(
-        pos,
-        BT.Move(pos, **kwargs),
-        name="Shards Trap Avoid - Move",
-    )
+    return BT.Move(pos, extra_obstacles=_shards_active_trap_circles, **kwargs)
 
 
 class _ShardsCombatTrapAvoidNode(BehaviorTree.Node):
@@ -4187,9 +3531,9 @@ def TorchAwareVanquish(
             flag_heroes_to_waypoint=flag_heroes_to_waypoint,
             move_tolerance=move_tolerance,
             log=False,
+            extra_obstacles=_shards_active_trap_circles,
         )
-        destination = list(points)[-1] if points else None
-        return ShardsTrapGuard(destination, child, name=f"Shards Trap Guard - {name}")
+        return child
 
     return _torch_aware_combat_node(name, _create)
 
@@ -4203,10 +3547,11 @@ def TorchAwareMoveAndKill(
     """Preserve MoveAndKill semantics while applying the automatic torch combat policy."""
 
     def _create() -> BehaviorTree:
-        return ShardsTrapGuard(
+        return BT.MoveAndKill(
             pos,
-            BT.MoveAndKill(pos, clear_area_radius=clear_area_radius, log=False),
-            name=f"Shards Trap Guard - {name}",
+            clear_area_radius=clear_area_radius,
+            log=False,
+            extra_obstacles=_shards_active_trap_circles,
         )
 
     return _torch_aware_combat_node(name, _create)
@@ -4343,14 +3688,6 @@ def _log_torch_ground_diagnostics() -> None:
                         item_id = int(Agent.GetItemAgentItemID(agent_id) or 0)
                         if item_id > 0:
                             model_id = int(GLOBAL_CACHE.Item.GetModelID(item_id) or 0)
-                            direct_model_id = int(PyItem.PyItem(item_id).model_id or 0)
-                            if direct_model_id != model_id:
-                                PySystem.Console.Log(
-                                    MODULE_NAME,
-                                    f"[Torch Cache] ItemID={item_id}, "
-                                    f"Cached={model_id}, Direct={direct_model_id}",
-                                    PySystem.Console.MessageType.Warning,
-                                )
                         x, y = Agent.GetXY(agent_id)
                         player_distance = ((float(x) - float(px)) ** 2 + (float(y) - float(py)) ** 2) ** 0.5
                         if drop_pos is not None:
@@ -5136,7 +4473,7 @@ def MoveBetweenBraziersWithFlameRecovery(
 
 
 def _configure_botting_tree(tree: BottingTree) -> None:
-    tree.Config.ConfigureUpkeep(
+    _configure_upkeep(tree,
         looting_enabled=True,
         auto_inventory_handler_enabled=True,
         consumable_upkeeps=_enabled_consumable_upkeeps(),
@@ -5443,18 +4780,15 @@ def _vanquish_point_steps(
                 lambda point=point, name=name: _map_guarded_point(
                     name=name,
                     map_id=map_id,
-                    child=ShardsTrapGuard(
-                        point,
-                        BT.VanquishNode(
-                            [point],
-                            name=name,
-                            clear_area_radius=clear_area_radius,
-                            pause_on_combat=pause_on_combat,
-                            flag_heroes_to_waypoint=flag_heroes_to_waypoint,
-                            move_tolerance=move_tolerance,
-                            log=False,
-                        ),
-                        name=f"Shards Trap Guard - {name}",
+                    child=BT.VanquishNode(
+                        [point],
+                        name=name,
+                        clear_area_radius=clear_area_radius,
+                        pause_on_combat=pause_on_combat,
+                        flag_heroes_to_waypoint=flag_heroes_to_waypoint,
+                        move_tolerance=move_tolerance,
+                        log=False,
+                        extra_obstacles=_shards_active_trap_circles,
                     ),
                     skip_if_in_maps=skip_if_in_maps,
                 ),
@@ -5813,14 +5147,11 @@ def Level3_Brigant() -> BehaviorTree:
     return BT.Sequence(
         name="Run Shards of Orr Level 3",
         children=[
-            ShardsTrapGuard(
+            BT.MoveAndKill(
                 Vec2f(-11147, 2644),
-                BT.MoveAndKill(
-                    Vec2f(-11147, 2644),
-                    clear_area_radius=Range.Spirit.value,
-                    log=False,
-                ),
-                name="Shards Trap Guard - Level 3 Brigant Fight",
+                clear_area_radius=Range.Spirit.value,
+                log=False,
+                extra_obstacles=_shards_active_trap_circles,
             ),
             WhitelistDungeonKeyAllAccounts(),
             ShardsTrapMove(Vec2f(-9888.47, 2892.00)),
@@ -5909,7 +5240,7 @@ def ClearFendiArenaWithBossPriority() -> BehaviorTree:
     Priority:
       1. Any alive enemy with Agent.HasBossGlow().
       2. Any alive enemy whose decoded name contains "Fendi" (safety fallback).
-      3. Nearest remaining enemy.
+      3. Wait for Fendi or his Soul if neither priority target is available.
 
     The selected enemy is also called as the party target so HeroAI can follow
     the same focus. The node deliberately survives every Fendi <-> Soul
@@ -6008,7 +5339,7 @@ def ClearFendiArenaWithBossPriority() -> BehaviorTree:
                 return BehaviorTree.NodeState.SUCCESS
 
             return BehaviorTree.NodeState.RUNNING
-        
+
         if chest_present and not _priority_boss_targets(enemies):
             PySystem.Console.Log(MODULE_NAME, 'Fendi final chest detected with only normal enemies remaining. Handing final cleanup to ClearEnemiesInArea.', PySystem.Console.MessageType.Info)
             state["last_target_id"] = 0
@@ -6073,6 +5404,7 @@ def Level3_FendiFight() -> BehaviorTree:
                 ClearFendiArenaWithBossPriority(),
                 name="Fendi Priority Combat - Trap Avoid",
             ),
+            # Record the run at boss completion, before final cleanup and chest travel.
             _record_run_end_node(),
             ShardsCombatTrapAvoid(
                 BT.ClearEnemiesInArea(Vec2f(*FENDI_FIGHT_CENTER), radius=FENDI_FIGHT_RADIUS, log=True),
@@ -6099,7 +5431,7 @@ def Level3_FendiFight() -> BehaviorTree:
 # region 26 | Level 3: final chest
 
 def Level3_Chest() -> BehaviorTree:
-    """Stage the party at the chest, stop the timer, suspend consumables,
+    """Stage the party at the chest, suspend consumables,
     then open the final chest in multibox while normal auto-loot remains active.
     """
 
@@ -6108,7 +5440,6 @@ def Level3_Chest() -> BehaviorTree:
         children=[
             ShardsTrapMove(Vec2f(-15198.0, 16839.0), pause_on_combat=False, log=False),
             ShardsTrapMove(FENDI_CHEST_SAFE_POSITION, pause_on_combat=False, log=False),
-            # The timed run ends at the chest, immediately before interaction.
             # From this point until the next Level 1 start, consets, direct PCons
             # and summoning-stone usage/recovery are all suspended. Auto-loot stays on.
             _runtime_consumable_upkeep_node(False),
@@ -6500,18 +5831,6 @@ def _shards_flame_warning(key: str, message: str) -> None:
         PySystem.Console.Log(MODULE_NAME, message, PySystem.Console.MessageType.Warning)
 
 
-def _shards_messaging_pause_api():
-    """Use the ACTIVE Messaging widget's snapshot owner, not a second import."""
-    from Py4GWCoreLib.py4gwcorelib_src.WidgetManager import get_widget_handler
-    widget = get_widget_handler().get_widget_info('System/Messaging.py')
-    if widget is None:
-        widget = get_widget_handler().get_widget_info('Messaging')
-    module = widget.module if widget is not None else None
-    if module is None or not callable(getattr(module, 'AcquireHeroAIPause', None)) or not callable(getattr(module, 'ReleaseHeroAIPause', None)):
-        return None
-    return module
-
-
 class _ShardsFollowerFlameHold:
     """Per-client GID 8143 latch; no shared HeroAI runtime hook."""
 
@@ -6525,11 +5844,7 @@ class _ShardsFollowerFlameHold:
     def release(self) -> None:
         if self._lease_requested:
             try:
-                module = _shards_messaging_pause_api()
-                if module is not None:
-                    module.ReleaseHeroAIPause(_SHARDS_FLAME_OWNER)
-                else:
-                    _shards_flame_warning('release', '[FlameHold] Messaging unavailable; pause lease will expire automatically.')
+                release_hero_ai_lease(str(Player.GetAccountEmail() or ''), _SHARDS_FLAME_OWNER)
             except Exception as exc:
                 _shards_flame_warning('release', f'[FlameHold] Release failed; lease will expire: {exc}')
         if self._agent_id:
@@ -6587,12 +5902,10 @@ class _ShardsFollowerFlameHold:
                 self._agent_id = int(nearest['agent_id'])
                 PySystem.Console.Log(MODULE_NAME, f'[FlameHold] GID 8143 ON at {distance:.0f}u; requesting local pause.', PySystem.Console.MessageType.Info)
 
-            module = _shards_messaging_pause_api()
-            if module is None:
-                _shards_flame_warning('api', '[FlameHold] Scoped Messaging pause API is unavailable; follower hold cannot be applied.')
-                return
-            if not module.AcquireHeroAIPause(_SHARDS_FLAME_OWNER, lease_ms=2000):
-                _shards_flame_warning('busy', '[FlameHold] Messaging is busy or local options unavailable; retrying pause.')
+            try:
+                acquire_hero_ai_lease(str(Player.GetAccountEmail() or ''), _SHARDS_FLAME_OWNER, 2000)
+            except Exception as exc:
+                _shards_flame_warning('api', f'[FlameHold] HeroAI lease unavailable; retrying pause: {exc}')
                 return
             if not self._lease_requested:
                 PySystem.Console.Log(MODULE_NAME, '[FlameHold] Local HeroAI paused through Messaging.', PySystem.Console.MessageType.Info)
@@ -6677,7 +5990,6 @@ def main() -> None:
     _enable_shards_follower_guards(tree)
     _sync_consumable_upkeeps()
     tree.tick()
-    _tick_direct_pcon_upkeep()
     tree.UI.draw_window(
         icon_path=TEXTURE,
         iconwidth=96,

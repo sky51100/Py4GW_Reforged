@@ -9,6 +9,12 @@ from ..enums_src.Model_enums import ModelID
 if TYPE_CHECKING:
     from ..BottingTree import BottingTree
 
+_CLASSIC_CONSET: tuple[int, ...] = (
+    int(ModelID.Essence_Of_Celerity.value),
+    int(ModelID.Grail_Of_Might.value),
+    int(ModelID.Armor_Of_Salvation.value),
+)
+
 class _BottingTreeConfig:
     def __init__(self, parent: 'BottingTree'):
         self.parent = parent
@@ -261,10 +267,34 @@ class _BottingTreeConfig:
         model_id = int(model_id)
         return [
             (
-                f'ConsumableService:{model_id}',
-                lambda model_id=model_id: RoutinesBT.Upkeepers.ConsumableService(model_id),
+                f'ConsumableUpkeep:{model_id}',
+                lambda model_id=model_id: RoutinesBT.Consumables.Upkeep(model_id),
             )
         ]
+
+    @staticmethod
+    def _trifecta_conset_steps() -> list[tuple[str, object]]:
+        # Heroes' Trifecta first; each conset item waits while a Trifecta is in the inventory.
+        # One party copy at a time, from whichever account carries it.
+        trifecta = int(ModelID.Heroes_Trifecta.value)
+        steps: list[tuple[str, object]] = [
+            (
+                f'ConsumableUpkeep:{trifecta}',
+                lambda: RoutinesBT.Consumables.Upkeep(trifecta, single_carrier=True),
+            )
+        ]
+        for model_id in _CLASSIC_CONSET:
+            steps.append(
+                (
+                    f'ConsumableUpkeep:{model_id}',
+                    lambda model_id=model_id: RoutinesBT.Consumables.Upkeep(
+                        model_id,
+                        defer_to_model_ids=[trifecta],
+                        single_carrier=True,
+                    ),
+                )
+            )
+        return steps
 
     def ConfigureUpkeep(
         self,
@@ -337,28 +367,25 @@ class _BottingTreeConfig:
             )
 
         configured_consumables = tuple(int(model) for model in (consumable_upkeeps or ()))
-        classic_conset = {
-            int(ModelID.Essence_Of_Celerity.value),
-            int(ModelID.Grail_Of_Might.value),
-            int(ModelID.Armor_Of_Salvation.value),
-        }
-        if prefer_heroes_trifecta and classic_conset.issubset(configured_consumables):
-            upkeep_steps.append(('ConsetService', lambda: RoutinesBT.Upkeepers.ConsetService()))
-            configured_consumables = tuple(model for model in configured_consumables if model not in classic_conset)
+        if prefer_heroes_trifecta and set(_CLASSIC_CONSET).issubset(configured_consumables):
+            upkeep_steps.extend(self._trifecta_conset_steps())
+            configured_consumables = tuple(
+                model for model in configured_consumables if model not in _CLASSIC_CONSET
+            )
         for consumable_spec in configured_consumables:
             upkeep_steps.extend(self._consumable_upkeep_steps(consumable_spec))
 
         self.parent.SetUpkeepTrees(upkeep_steps)
-
-        self.parent._nearest_shrine_recovery_enabled = bool(enable_nearest_shrine_recovery)
-        self.parent.ConfigureShrineRecoveryCheckpoints(shrine_recovery_checkpoints)
-
         if enable_party_member_recovery:
             self.parent.EnsurePartyMemberRecoveryService(
                 regroup_distance=party_member_recovery_distance,
                 log=party_member_recovery_log,
                 recovery_timeout_ms=party_member_recovery_timeout_ms,
             )
+
+        self.parent._nearest_shrine_recovery_enabled = bool(enable_nearest_shrine_recovery)
+        self.parent.ConfigureShrineRecoveryCheckpoints(shrine_recovery_checkpoints)
+
 
         if enable_party_wipe_recovery:
             default_step_name: str | Callable[[], str | None] | None = party_wipe_default_step_name
@@ -391,7 +418,7 @@ class _BottingTreeConfig:
         enable_explorable_imp_service: bool = True,
         consumable_upkeeps: list[int] | tuple[int, ...] | None = None,
         prefer_heroes_trifecta: bool = False,
-        enable_party_member_recovery: bool = False,
+        enable_party_member_recovery: bool = True,
         party_member_recovery_distance: float = 500.0,
         party_member_recovery_log: bool = True,
         party_member_recovery_timeout_ms: float = 60000.0,

@@ -1135,7 +1135,15 @@ def ToLionsArch() -> BehaviorTree:
             BT.WaitForMapLoad(map_name="Lion's Gate", timeout_ms=30000),
             BT.VanquishNode(steps=[(-1181, 1038)]),
             BT.DialogAtXY(pos=(-1181, 1038), dialog_id=0x85),
-            BT.Travel(target_map_id=55),
+            # Neiro only opens the gate: Lion's Arch must be entered on foot,
+            # map travel to it is not available yet. Walk up to the gateway,
+            # then straight into the portal without pathing (the trigger is
+            # past where the pathfinder routes).
+            BT.Move((-1961, 1460)),
+            BT.MoveDirect((-2000, 1500), strict_path=True),
+            BT.WaitForMapLoad(map_id=LIONS_ARCH, timeout_ms=30000),
+            # Settle in Lion's Arch before the next step travels away.
+            BT.Wait(duration_ms=3000),
         ],
     )
 
@@ -1159,9 +1167,23 @@ def UnlockOlias() -> BehaviorTree:
             BT.Wait(duration_ms=3000),
             BT.MoveAndDialog(pos=(5117.00, 10515.00), dialog_id=0x830E04),
             ConfigureAggressiveEnv(),
-            BT.VanquishNode(steps=[(8518.10, 9309.66), (8067.40, 5703.23), (5657.20, 4485.55), (4461.65, -710.88), (9973.11, 1581.00)]),
-            BT.Wait(duration_ms=30000),
-            BT.WaitForMapLoad(map_id=55, timeout_ms=30000),
+            # Completing the quest teleports the party to Lion's Arch, often
+            # before this route is done. Stop the route there: its remaining
+            # moves would fail inside Lion's Arch and restart the whole step.
+            BT.RunUntilMapLoad(
+                BT.VanquishNode(
+                    steps=[
+                        (8518.10, 9309.66),
+                        (8067.40, 5703.23),
+                        (5657.20, 4485.55),
+                        (4461.65, -710.88),
+                        (9973.11, 1581.00),
+                    ]
+                ),
+                map_id=LIONS_ARCH,
+                timeout_ms=120000,
+            ),
+            BT.WaitForMapLoad(map_id=LIONS_ARCH, timeout_ms=30000),
             BT.LeaveParty(),
             BT.Travel(target_map_id=KAMADAN),
             BT.Move((-8149.02, 14900.65)),

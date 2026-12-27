@@ -8,13 +8,11 @@ import Py4GW
 import PySystem
 import PyImGui
 from Py4GWCoreLib import (
-    Agent,
     ConsoleLog,
     GLOBAL_CACHE,
     Map,
     Player,
     Range,
-    Routines,
 )
 from Py4GWCoreLib.py4gwcorelib_src.system_settings.name_obfuscation import display_account_name
 from Py4GWCoreLib.BottingTree import BottingTree
@@ -22,7 +20,6 @@ from Py4GWCoreLib.ImGui_src.types import Alignment
 from Py4GWCoreLib import ImGui
 from Py4GWCoreLib.py4gwcorelib_src.Color import Color
 from Py4GWCoreLib.Context import GWContext
-from Py4GWCoreLib.Item import has_active_party_summon
 from Py4GWCoreLib.Listeners import Listeners
 from Py4GWCoreLib.native_src.internals.types import Vec2f
 from Py4GWCoreLib.py4gwcorelib_src.BehaviorTree import BehaviorTree
@@ -30,17 +27,17 @@ from Py4GWCoreLib.py4gwcorelib_src.Settings import Settings
 from Py4GWCoreLib.routines_src.BehaviourTrees import BT as RoutinesBT
 from Py4GWCoreLib.routines_src.behaviourtrees_src.shared import BTShared
 from Sources.ApoSource.ApoBottingLib import wrappers as BT
-from Widgets.System.Messaging import get_inventory_count, reset_inventory_count
 
 from Py4GWCoreLib.enums_src.Multiboxing_enums import SharedCommandType
 from Py4GWCoreLib.enums_src.Player_enums import PlayerStatus
+from Py4GWCoreLib.enums import HeroType, ModelID, outpost_name_to_id
 
 TEXTURE = os.path.join(PySystem.Console.get_projects_path(), "Assets", "Textures", "Module_Icons", "doa.png")
 MODULE_ICON = "Assets\\Textures\\Module_Icons\\doa.png"
 
 MODULE_NAME = "Farm Gemstones Redux"
-GATE_OF_ANGUISH_OUTPOST = 474
-MISSION_MAP = 445
+GATE_OF_ANGUISH_OUTPOST = outpost_name_to_id["Gate of Anguish"]
+MISSION_MAP = outpost_name_to_id["The Ebony Citadel of Mallyx"]
 
 ENTRY_PRIEST_COORDS = Vec2f(6010, -13344)
 ENTRY_DIALOG_ID = 0x84
@@ -48,21 +45,25 @@ ENTRY_DIALOG_ID = 0x84
 FIGHT_POSITION = (-3379.43, -4959.41)
 DEFENSE_LEASH_MAX_DISTANCE = 1200.0
 DEFENSE_LEASH_RELEASE_DISTANCE = 650.0
-DEFENSE_LEASH_REISSUE_MS = 400
-GEMSTONE_HERO_IDS = (21, 25, 14,4)
+GEMSTONE_HERO_IDS = (
+    int(HeroType.Livia),
+    int(HeroType.Xandra),
+    int(HeroType.Olias),
+    int(HeroType.MasterOfWhispers),
+)
 
 GEMSTONE_MODEL_IDS = (
-    21128,  # Margonite Gemstone
-    21129,  # Stygian Gemstone
-    21130,  # Titan Gemstone
-    21131,  # Torment Gemstone
+    int(ModelID.Margonite_Gemstone),
+    int(ModelID.Stygian_Gemstone),
+    int(ModelID.Titan_Gemstone),
+    int(ModelID.Torment_Gemstone),
 )
 
 GEMSTONE_NAMES = {
-    21128: "Margonite",
-    21129: "Stygian",
-    21130: "Titan",
-    21131: "Torment",
+    int(ModelID.Margonite_Gemstone): "Margonite",
+    int(ModelID.Stygian_Gemstone): "Stygian",
+    int(ModelID.Titan_Gemstone): "Titan",
+    int(ModelID.Torment_Gemstone): "Torment",
 }
 
 STATISTICS_FILE = (
@@ -76,8 +77,6 @@ _GEMSTONE_DROP_SECTIONS = {
     for model_id in GEMSTONE_MODEL_IDS
 }
 
-_INVENTORY_QUERY_TIMEOUT_MS = 10_000
-_INVENTORY_QUERY_POLL_MS = 200
 
 _settings = Settings(STATISTICS_FILE, "global")
 _statistics_loaded = False
@@ -109,8 +108,6 @@ _statistics_reset_pending = False
 _t_run_start = 0.0
 _current_run_time = 0.0
 _run_gemstone_snapshot: dict[str, dict[int, int]] = {}
-
-SUMMON_SETTLE_MS = 3_000
 
 # Simple fixed-area defense.
 # The run is only validated after the mission objective changes.
@@ -389,43 +386,6 @@ def StartRunStatistics() -> BehaviorTree:
     return _statistics_action_node("Start Gemstone Run Statistics", _start)
 
 
-def _shared_model_count(account: object, model_id: int) -> int | None:
-    inventory_bags = getattr(account, "InventoryBags", None)
-    if inventory_bags is None:
-        return None
-
-    try:
-        bags = list(inventory_bags.iter_bags())
-    except Exception:
-        return None
-
-    if not bags:
-        return None
-
-    total = 0
-    saw_slots_container = False
-
-    try:
-        for bag in bags:
-            slots = getattr(bag, "Slots", None)
-            if slots is None:
-                continue
-
-            saw_slots_container = True
-
-            for slot in slots:
-                if int(getattr(slot, "ModelID", 0) or 0) != int(model_id):
-                    continue
-                total += max(
-                    0,
-                    int(getattr(slot, "Quantity", 0) or 0),
-                )
-    except Exception:
-        return None
-
-    return total if saw_slots_container else None
-
-
 def _apply_inventory_capture(
     counts: dict[str, dict[int, int]],
     *,
@@ -497,13 +457,6 @@ def _apply_inventory_capture(
     )
 
 
-class _GemstoneInventoryState(TypedDict):
-    started: bool
-    counts: dict[str, dict[int, int]]
-    pending: dict[tuple[str, int], tuple[str, int]]
-    request_started_at: float
-
-
 def CaptureGemstoneInventory(*, after_run: bool) -> BehaviorTree:
     node_name = (
         "Capture Gemstones After Run"
@@ -511,165 +464,34 @@ def CaptureGemstoneInventory(*, after_run: bool) -> BehaviorTree:
         else "Snapshot Gemstones Before Run"
     )
 
-    state: _GemstoneInventoryState = {
-        "started": False,
-        "counts": {},
-        "pending": {},
-        "request_started_at": 0.0,
-    }
-
-    def _reset() -> None:
-        state["started"] = False
-        state["counts"] = {}
-        state["pending"] = {}
-        state["request_started_at"] = 0.0
-
-    def _store(
-        account_key: str,
-        model_id: int,
-        count: int,
-    ) -> None:
-        counts: dict[str, dict[int, int]] = state["counts"]
-        account = counts.setdefault(account_key, {})
-        account[int(model_id)] = max(0, int(count))
-
-    def _start() -> bool:
-        _load_statistics()
-        _refresh_character_names()
-
-        local_email = str(Player.GetAccountEmail() or "").strip()
-        if not local_email:
-            return False
-
-        local_key = _account_key(local_email)
-
-        for model_id in GEMSTONE_MODEL_IDS:
-            _store(
-                local_key,
-                int(model_id),
-                int(GLOBAL_CACHE.Inventory.GetModelCount(int(model_id))),
-            )
-
-        pending: dict[tuple[str, int], tuple[str, int]] = {}
-        mirror_reads = 0
-
-        for account in _statistics_accounts():
-            email = str(
-                getattr(account, "AccountEmail", "") or ""
-            ).strip()
-
-            if not email or email == local_email:
-                continue
-
-            account_key = _account_key(email)
-
-            for model_id in GEMSTONE_MODEL_IDS:
-                model_id = int(model_id)
-                mirrored = _shared_model_count(account, model_id)
-
-                if mirrored is not None:
-                    _store(account_key, model_id, mirrored)
-                    mirror_reads += 1
-                    continue
-
-                reset_inventory_count(email, model_id, model_id)
-
-                try:
-                    GLOBAL_CACHE.ShMem.SendMessage(
-                        local_email,
-                        email,
-                        SharedCommandType.InventoryQuery,
-                        (
-                            float(model_id),
-                            float(model_id),
-                            0.0,
-                            0.0,
-                        ),
-                        ("report_inventory_count",),
-                    )
-                    pending[(email, model_id)] = (
-                        account_key,
-                        model_id,
-                    )
-                except Exception:
-                    continue
-
-        state["pending"] = pending
-        state["started"] = True
-        state["request_started_at"] = (
-            time.monotonic() if pending else 0.0
-        )
-
-        if pending:
-            PySystem.Console.Log(
-                MODULE_NAME,
-                (
-                    "[Statistics] Inventory snapshot: "
-                    f"{mirror_reads} mirrored gemstone count(s), "
-                    f"{len(pending)} IPC fallback request(s)."
-                ),
-                PySystem.Console.MessageType.Info,
-            )
-
-        return True
-
     def _tick(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
         try:
             if bool(node.blackboard.get("USER_INTERRUPT_ACTIVE", False)):
-                _reset()
                 return BehaviorTree.NodeState.FAILURE
 
-            if not bool(state["started"]):
-                if not _start():
-                    return BehaviorTree.NodeState.RUNNING
+            _load_statistics()
+            _refresh_character_names()
 
-            pending: dict[
-                tuple[str, int],
-                tuple[str, int],
-            ] = state["pending"]
+            local_email = str(Player.GetAccountEmail() or "").strip()
+            if not local_email:
+                return BehaviorTree.NodeState.RUNNING
 
-            for request_key in list(pending):
-                email, model_id = request_key
-                account_key, _ = pending[request_key]
-
-                count = int(
-                    get_inventory_count(
-                        email,
-                        int(model_id),
-                        int(model_id),
-                    )
-                )
-
-                if count < 0:
+            counts: dict[str, dict[int, int]] = {
+                _account_key(local_email): {
+                    int(model_id): max(0, int(GLOBAL_CACHE.Inventory.GetModelCount(int(model_id))))
+                    for model_id in GEMSTONE_MODEL_IDS
+                }
+            }
+            for account in _statistics_accounts():
+                email = str(getattr(account, "AccountEmail", "") or "").strip()
+                if not email or email == local_email:
                     continue
+                counts[_account_key(email)] = {
+                    int(model_id): GLOBAL_CACHE.ShMem.GetAccountInventoryModelCount(email, int(model_id))
+                    for model_id in GEMSTONE_MODEL_IDS
+                }
 
-                _store(account_key, int(model_id), count)
-                pending.pop(request_key, None)
-
-            if pending:
-                elapsed_ms = (
-                    time.monotonic()
-                    - float(state["request_started_at"] or 0.0)
-                ) * 1000.0
-
-                if elapsed_ms < _INVENTORY_QUERY_TIMEOUT_MS:
-                    return BehaviorTree.NodeState.RUNNING
-
-                for email, model_id in list(pending):
-                    PySystem.Console.Log(
-                        MODULE_NAME,
-                        (
-                            "[Statistics] Inventory query timeout: "
-                            f"{_account_label(_account_key(email))}, model={model_id}."
-                        ),
-                        PySystem.Console.MessageType.Warning,
-                    )
-                    pending.pop((email, model_id), None)
-
-            counts: dict[str, dict[int, int]] = state["counts"]
             _apply_inventory_capture(counts, after_run=after_run)
-
-            _reset()
             return BehaviorTree.NodeState.SUCCESS
 
         except Exception as exc:
@@ -678,14 +500,12 @@ def CaptureGemstoneInventory(*, after_run: bool) -> BehaviorTree:
                 f"[Statistics] {node_name} failed: {exc}",
                 PySystem.Console.MessageType.Warning,
             )
-            _reset()
             return BehaviorTree.NodeState.SUCCESS
 
     return BehaviorTree(
         BehaviorTree.ActionNode(
             name=node_name,
             action_fn=_tick,
-            aftercast_ms=_INVENTORY_QUERY_POLL_MS,
         )
     )
 
@@ -1202,431 +1022,16 @@ def ConfigureGemstoneLootAllAccounts() -> BehaviorTree:
     )
 
 
-def _shared_accounts() -> list[object]:
-    """Forsaken-style shared-memory account discovery."""
-    try:
-        accounts = GLOBAL_CACHE.ShMem.GetAllAccountData(sort_results=False)
-    except TypeError:
-        accounts = GLOBAL_CACHE.ShMem.GetAllAccountData()
-    except Exception:
-        accounts = []
-
-    unique: list[object] = []
-    seen: set[str] = set()
-
-    for account in accounts or []:
-        email = str(getattr(account, "AccountEmail", "") or "").strip()
-        if not email or email in seen:
-            continue
-        seen.add(email)
-        unique.append(account)
-
-    return unique
-
-
-def _shared_account_label(account: object) -> str:
-    agent_data = getattr(account, "AgentData", None)
-    character_name = str(getattr(agent_data, "CharacterName", "") or "").strip()
-    fallback = str(getattr(account, "AccountEmail", "") or "Unknown account")
-    return display_account_name(character_name, fallback)
-
-
-def _summoning_target_accounts() -> list[tuple[str, str]]:
-    """Return the same account set used by the proven Forsaken multibox flow."""
-    targets: list[tuple[str, str]] = []
-    seen: set[str] = set()
-
-    for account in _shared_accounts():
-        email = str(getattr(account, "AccountEmail", "") or "").strip()
-        if email and email not in seen:
-            seen.add(email)
-            targets.append((email, _shared_account_label(account)))
-
-    local_email = str(Player.GetAccountEmail() or "").strip()
-    if local_email and local_email not in seen:
-        targets.append((local_email, display_account_name(str(Player.GetName() or ""), local_email)))
-
-    return targets
-
-
-def _summoning_recipient_emails() -> list[str]:
-    return [email for email, _label in _summoning_target_accounts()]
-
-
-def UseAvailableSummoningStone() -> BehaviorTree:
-    """Broadcast the native UseSummoningStone command like Forsaken BT."""
-
-    def _dispatch(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
-        sender_email = str(Player.GetAccountEmail() or "").strip()
-        recipients = _summoning_recipient_emails()
-
-        if not sender_email or not recipients:
-            return BehaviorTree.NodeState.SUCCESS
-
-        for receiver_email in recipients:
-            try:
-                GLOBAL_CACHE.ShMem.SendMessage(
-                    sender_email,
-                    receiver_email,
-                    SharedCommandType.UseSummoningStone,
-                    (0.0, 0.0, 0.0, 0.0),
-                    ("", "", "", ""),
-                )
-            except Exception:
-                continue
-
-        ConsoleLog(
-            MODULE_NAME,
-            f"[Summoning] Request sent to {len(recipients)} account(s).",
-        )
-        return BehaviorTree.NodeState.SUCCESS
-
-    return BT.Sequence(
-        name="Use Available Summoning Stone",
-        children=[
-            _make_action_node(
-                "Use Summoning Stone (Multibox Non Blocking)",
-                _dispatch,
-            ),
-            BT.Wait(SUMMON_SETTLE_MS),
-        ],
-    )
-
-
-class _SummoningRecoveryState(TypedDict):
-    map_id: int
-    saw_active_summon: bool
-    recovering: bool
-    targets: list[tuple[str, str]]
-    target_index: int
-    next_attempt_ms: float
-
-
-def SummoningStoneRecoveryService() -> BehaviorTree:
-    """Replace a lost summon during the defense using the Forsaken pattern."""
-
-    ATTEMPT_INTERVAL_MS = 3_000.0
-    RETRY_CYCLE_DELAY_MS = 15_000.0
-
-    state: _SummoningRecoveryState = {
-        "map_id": 0,
-        "saw_active_summon": False,
-        "recovering": False,
-        "targets": [],
-        "target_index": 0,
-        "next_attempt_ms": 0.0,
-    }
-
-    def _reset_for_map(map_id: int) -> None:
-        state["map_id"] = int(map_id)
-        state["saw_active_summon"] = False
-        state["recovering"] = False
-        state["targets"] = []
-        state["target_index"] = 0
-        state["next_attempt_ms"] = 0.0
-
-    def _refresh_targets() -> list[tuple[str, str]]:
-        targets: list[tuple[str, str]] = []
-        seen: set[str] = set()
-
-        for email, label in _summoning_target_accounts():
-            email = str(email or "").strip()
-            if not email or email in seen:
-                continue
-            seen.add(email)
-            targets.append((email, str(label or email)))
-
-        state["targets"] = targets
-        return targets
-
-    def _tick(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
-        if not Map.IsMapReady() or Map.IsMapLoading() or not Map.IsExplorable():
-            return BehaviorTree.NodeState.RUNNING
-
-        map_id = int(Map.GetMapID() or 0)
-        if map_id != MISSION_MAP:
-            if map_id != int(state["map_id"] or 0):
-                _reset_for_map(map_id)
-            return BehaviorTree.NodeState.RUNNING
-
-        if map_id != int(state["map_id"] or 0):
-            _reset_for_map(map_id)
-            return BehaviorTree.NodeState.RUNNING
-
-        player_id = int(Player.GetAgentID() or 0)
-        if player_id <= 0 or not Agent.IsValid(player_id) or Agent.IsDead(player_id):
-            return BehaviorTree.NodeState.RUNNING
-
-        if Routines.Checks.Party.IsPartyWiped():
-            return BehaviorTree.NodeState.RUNNING
-
-        try:
-            summon_alive = bool(
-                has_active_party_summon(GLOBAL_CACHE.Party.GetOthers())
-            )
-        except Exception:
-            summon_alive = False
-
-        if summon_alive:
-            if bool(state["recovering"]):
-                ConsoleLog(
-                    MODULE_NAME,
-                    "[Summoning] Replacement summon detected; recovery stopped.",
-                )
-
-            state["saw_active_summon"] = True
-            state["recovering"] = False
-            state["targets"] = []
-            state["target_index"] = 0
-            state["next_attempt_ms"] = 0.0
-            return BehaviorTree.NodeState.RUNNING
-
-        # Do not invent a replacement if no successful summon has ever
-        # been observed on this mission instance.
-        if not bool(state["saw_active_summon"]):
-            return BehaviorTree.NodeState.RUNNING
-
-        now_ms = time.monotonic() * 1000.0
-
-        if not bool(state["recovering"]):
-            state["recovering"] = True
-            state["target_index"] = 0
-            state["next_attempt_ms"] = now_ms
-            _refresh_targets()
-            ConsoleLog(
-                MODULE_NAME,
-                "[Summoning] Active summon lost; trying replacement stones.",
-            )
-
-        if now_ms < float(state["next_attempt_ms"] or 0.0):
-            return BehaviorTree.NodeState.RUNNING
-
-        targets: list[tuple[str, str]] = list(state["targets"] or [])
-        if not targets:
-            targets = _refresh_targets()
-            if not targets:
-                state["next_attempt_ms"] = now_ms + RETRY_CYCLE_DELAY_MS
-                return BehaviorTree.NodeState.RUNNING
-
-        target_index = int(state["target_index"] or 0)
-
-        if target_index >= len(targets):
-            state["target_index"] = 0
-            state["targets"] = _refresh_targets()
-            state["next_attempt_ms"] = now_ms + RETRY_CYCLE_DELAY_MS
-            return BehaviorTree.NodeState.RUNNING
-
-        sender_email = str(Player.GetAccountEmail() or "").strip()
-        if not sender_email:
-            state["next_attempt_ms"] = now_ms + ATTEMPT_INTERVAL_MS
-            return BehaviorTree.NodeState.RUNNING
-
-        receiver_email, label = targets[target_index]
-        state["target_index"] = target_index + 1
-        state["next_attempt_ms"] = now_ms + ATTEMPT_INTERVAL_MS
-
-        try:
-            GLOBAL_CACHE.ShMem.SendMessage(
-                sender_email,
-                receiver_email,
-                SharedCommandType.UseSummoningStone,
-                (0.0, 0.0, 0.0, 0.0),
-            )
-            ConsoleLog(
-                MODULE_NAME,
-                f"[Summoning] Asking {label} to try a replacement stone.",
-            )
-        except Exception as exc:
-            ConsoleLog(
-                MODULE_NAME,
-                f"[Summoning] Replacement request failed for {label}: {exc}",
-                PySystem.Console.MessageType.Warning,
-            )
-
-        return BehaviorTree.NodeState.RUNNING
-
-    return BehaviorTree(
-        BehaviorTree.ActionNode(
-            name="Summoning Stone Recovery Service",
-            action_fn=_tick,
-            aftercast_ms=500,
-        )
-    )
-
-
 def SetDefenseLeashEnabled(enabled: bool) -> BehaviorTree:
     """Enable/disable the defense leash used only during Defend Zhellix."""
-    def _set(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
+    def _set(_node: BehaviorTree.Node) -> BehaviorTree.NodeState:
         global _defense_leash_enabled
         _defense_leash_enabled = bool(enabled)
-
-        # Never leave local headless combat disabled when the leash is turned off.
-        if not enabled:
-            node.blackboard["DEFENSE_LEASH_RETURNING"] = False
-            node.blackboard["combat_enabled_request"] = True
-
         return BehaviorTree.NodeState.SUCCESS
 
     return _make_action_node(
         "Enable Defense Leash" if enabled else "Disable Defense Leash",
         _set,
-    )
-
-
-def DefenseLeashService() -> BehaviorTree:
-    """
-    Keep the leader around FIGHT_POSITION while Defend Zhellix is active.
-
-    Priority rule:
-      - inside DEFENSE_LEASH_MAX_DISTANCE: combat owns movement;
-      - outside it: the leash temporarily disables LOCAL headless combat,
-        clears the current target and owns movement back to FIGHT_POSITION;
-      - once inside DEFENSE_LEASH_RELEASE_DISTANCE: combat is re-enabled.
-
-    Only the local leader's BottingTree combat engine is paused. Followers/heroes
-    continue fighting normally on their own clients / HeroAI.
-    """
-    state: dict[str, float | bool] = {
-        "returning": False,
-        "last_move_at": 0.0,
-    }
-
-    def _reset(node: BehaviorTree.Node, *, restore_combat: bool) -> None:
-        if restore_combat and bool(state["returning"]):
-            node.blackboard["combat_enabled_request"] = True
-        node.blackboard["DEFENSE_LEASH_RETURNING"] = False
-        state["returning"] = False
-        state["last_move_at"] = 0.0
-
-    def _tick(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
-        if not _defense_leash_enabled:
-            _reset(node, restore_combat=True)
-            return BehaviorTree.NodeState.RUNNING
-
-        if (
-            not Map.IsMapReady()
-            or Map.IsMapLoading()
-            or int(Map.GetMapID() or 0) != MISSION_MAP
-        ):
-            _reset(node, restore_combat=True)
-            return BehaviorTree.NodeState.RUNNING
-
-        if bool(node.blackboard.get("USER_INTERRUPT_ACTIVE", False)):
-            return BehaviorTree.NodeState.RUNNING
-
-        player_id = int(Player.GetAgentID() or 0)
-        if player_id <= 0 or not Agent.IsValid(player_id) or Agent.IsDead(player_id):
-            return BehaviorTree.NodeState.RUNNING
-
-        if Routines.Checks.Party.IsPartyWiped():
-            return BehaviorTree.NodeState.RUNNING
-
-        try:
-            player_x, player_y = Player.GetXY()
-        except Exception:
-            return BehaviorTree.NodeState.RUNNING
-
-        dx = float(player_x) - float(FIGHT_POSITION[0])
-        dy = float(player_y) - float(FIGHT_POSITION[1])
-        distance_sq = dx * dx + dy * dy
-
-        max_sq = DEFENSE_LEASH_MAX_DISTANCE * DEFENSE_LEASH_MAX_DISTANCE
-        release_sq = DEFENSE_LEASH_RELEASE_DISTANCE * DEFENSE_LEASH_RELEASE_DISTANCE
-
-        if not bool(state["returning"]):
-            if distance_sq <= max_sq:
-                node.blackboard["DEFENSE_LEASH_RETURNING"] = False
-                return BehaviorTree.NodeState.RUNNING
-
-            state["returning"] = True
-            state["last_move_at"] = 0.0
-            node.blackboard["DEFENSE_LEASH_RETURNING"] = True
-
-            # Critical part: stop the local combat engine before returning.
-            # This is consumed by BottingTree's HeroAI service on the next tick.
-            node.blackboard["combat_enabled_request"] = False
-
-            # Break any existing Interact/auto-attack chase immediately.
-            Player.ChangeTarget(0)
-
-            ConsoleLog(
-                MODULE_NAME,
-                (
-                    "[Gemstone] Defense leash triggered "
-                    f"(>{DEFENSE_LEASH_MAX_DISTANCE:.0f}); local combat paused."
-                ),
-            )
-
-        if distance_sq <= release_sq:
-            state["returning"] = False
-            state["last_move_at"] = 0.0
-            node.blackboard["DEFENSE_LEASH_RETURNING"] = False
-            node.blackboard["combat_enabled_request"] = True
-
-            ConsoleLog(
-                MODULE_NAME,
-                "[Gemstone] Defense position restored; local combat resumed.",
-            )
-            return BehaviorTree.NodeState.RUNNING
-
-        # Keep combat disabled for the whole return transaction.
-        node.blackboard["DEFENSE_LEASH_RETURNING"] = True
-        node.blackboard["combat_enabled_request"] = False
-
-        # Let the current cast finish, then take movement ownership.
-        if Routines.Checks.Player.IsCasting():
-            return BehaviorTree.NodeState.RUNNING
-
-        now_ms = time.monotonic() * 1000.0
-        if now_ms - float(state["last_move_at"] or 0.0) < DEFENSE_LEASH_REISSUE_MS:
-            return BehaviorTree.NodeState.RUNNING
-
-        # Clear any target that another routine may have assigned this frame,
-        # then issue the last movement command of the tick toward the center.
-        Player.ChangeTarget(0)
-        Player.Move(
-            float(FIGHT_POSITION[0]),
-            float(FIGHT_POSITION[1]),
-        )
-        state["last_move_at"] = now_ms
-
-        return BehaviorTree.NodeState.RUNNING
-
-    return BehaviorTree(
-        BehaviorTree.ActionNode(
-            name="Defense Leash Service",
-            action_fn=_tick,
-            aftercast_ms=100,
-        )
-    )
-
-
-def WaitForClearEnemiesInAreaLeashAware() -> BehaviorTree:
-    """Run the final active cleanup, but never issue enemy-chase orders while the leash owns movement."""
-    clear_tree = BT.WaitForClearEnemiesInArea(
-        *FIGHT_POSITION,
-        stable_clear_ms=POST_OBJECTIVE_STABLE_CLEAR_MS,
-        radius=DEFENSE_RADIUS,
-        log=True,
-        keep_player_near_center=False,
-    )
-
-    def _tick(node: BehaviorTree.Node) -> BehaviorTree.NodeState:
-        if bool(node.blackboard.get("DEFENSE_LEASH_RETURNING", False)):
-            return BehaviorTree.NodeState.RUNNING
-
-        clear_tree.blackboard = node.blackboard
-        result = BehaviorTree.Node._normalize_state(clear_tree.tick())
-        if result is None:
-            raise TypeError("Leash-aware clear-area tree returned a non-NodeState result.")
-        return result
-
-    return BehaviorTree(
-        BehaviorTree.ActionNode(
-            name="Leash Aware Final Area Cleanup",
-            action_fn=_tick,
-            aftercast_ms=100,
-        )
     )
 
 
@@ -1895,7 +1300,13 @@ def DefendZhellix() -> BehaviorTree:
             BT.Sequence(
                 name="Post Objective Area Cleanup",
                 children=[
-                    WaitForClearEnemiesInAreaLeashAware(),
+                    BT.WaitForClearEnemiesInArea(
+                        *FIGHT_POSITION,
+                        stable_clear_ms=POST_OBJECTIVE_STABLE_CLEAR_MS,
+                        radius=DEFENSE_RADIUS,
+                        log=True,
+                        keep_player_near_center=False,
+                    ),
                 ],
             ),
             SetDefenseLeashEnabled(False),
@@ -2026,7 +1437,6 @@ def SetupDefense() -> BehaviorTree:
             BT.Move(
                 Vec2f(*FIGHT_POSITION),
             ),
-            UseAvailableSummoningStone(),
         ],
     )
 
@@ -2085,14 +1495,18 @@ def _configure_botting_tree(tree: BottingTree) -> None:
         enable_party_wipe_recovery=False,
         heroai_state_logging=False,
     )
-    tree.AddServiceTree(
-        "SummoningStoneRecoveryService",
-        SummoningStoneRecoveryService,
+    tree.EnsureSummoningStonePartyService(map_ids=(MISSION_MAP,))
+    tree.EnsureFightLeashService(
+        _defense_leash,
+        slack=DEFENSE_LEASH_MAX_DISTANCE - DEFENSE_LEASH_RELEASE_DISTANCE,
     )
-    tree.AddServiceTree(
-        "DefenseLeashService",
-        DefenseLeashService,
-    )
+
+
+def _defense_leash() -> tuple[tuple[float, float], float] | None:
+    """Leash the leader to FIGHT_POSITION only while Defend Zhellix runs."""
+    if not _defense_leash_enabled or int(Map.GetMapID() or 0) != MISSION_MAP:
+        return None
+    return FIGHT_POSITION, DEFENSE_LEASH_MAX_DISTANCE
 
 
 def get_execution_steps() -> list[tuple[str, Callable[[], BehaviorTree]]]:

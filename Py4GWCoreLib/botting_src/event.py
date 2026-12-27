@@ -226,7 +226,6 @@ class OnPartyMemberDeadBehind(Event):
 
         return False
 
-    
 class OnStuck(Event):
     def __init__(self, parent: "BotConfig", name: str = "OnStuckEvent", *, interval_ms: int = 1000, callback=None, active= False):
         super().__init__(parent, name, interval_ms=interval_ms, callback=callback)

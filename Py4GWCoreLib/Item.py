@@ -817,71 +817,27 @@ def is_active_summoning_stone_ally(
         return False
 
 
-_SUMMON_SCAN_VERSION = "summon-agent-scan-v2-20261017"
-
-
-def _summon_scan_candidates():
-    """Collect only agent IDs that Py4GW already exposes in its public arrays.
-
-    The raw agent array is checked first, as in the original Work Branch. The
-    category arrays are additional sources: some builds enumerate allies and
-    NPC/minipets differently. The detector itself remains unchanged.
-    """
-    from .AgentArray import AgentArray
-    from .Party import Party
-
-    seen = set()
-    candidate_ids = []
-    counts = {}
-    errors = {}
-    sources = (
-        ("all", AgentArray.GetAgentArray),
-        ("ally", AgentArray.GetAllyArray),
-        ("npc_minipet", AgentArray.GetNPCMinipetArray),
-        ("spirit_pet", AgentArray.GetSpiritPetArray),
-        ("others", Party.GetOthers),
-    )
-    for label, reader in sources:
-        try:
-            records = reader() or []
-            # Iterate in the supplied order; errors in one array must not
-            # prevent another array from being examined.
-            count = 0
-            for raw in records:
-                try:
-                    agent_id = int(raw or 0)
-                except (ValueError, TypeError):
-                    continue
-                if agent_id <= 0:
-                    continue
-                count += 1
-                if agent_id not in seen:
-                    seen.add(agent_id)
-                    candidate_ids.append(agent_id)
-            counts[label] = count
-        except Exception as exc:
-            counts[label] = -1
-            errors[label] = type(exc).__name__ + ": " + str(exc)[:100]
-    return candidate_ids, counts, errors
-
-
 def has_active_party_summon(
     others: Iterable[int] | None = None,
     *,
     excluded_npc_names: Iterable[str] = (),
 ) -> bool:
-    """Return True when a living summoning-item ally exists in the instance.
+    """Return True when any living summoning-item ally exists in the instance.
 
     ``others`` is kept only for backward compatibility with existing callers.
-    ``excluded_npc_names`` excludes escort NPCs from the result when explicitly
-    requested; its empty default preserves Shards and every other caller.
+    Detection intentionally scans the full agent array because different
+    summoning items are exposed in different client arrays.
+
+    ``excluded_npc_names`` skips party allies with those names, for escort NPCs
+    that look like summons to the structural check (e.g. Tekks in Bogroot).
     """
-    from .AgentArray import AgentArray
     from .Agent import Agent
+    from .AgentArray import AgentArray
 
     excluded_names = frozenset(
         str(name).strip().casefold() for name in excluded_npc_names if str(name).strip()
     )
+
     try:
         agent_ids = AgentArray.GetAgentArray() or []
     except Exception:
@@ -890,18 +846,14 @@ def has_active_party_summon(
     for raw_agent_id in agent_ids:
         try:
             agent_id = int(raw_agent_id or 0)
-        except (TypeError, ValueError):
+        except Exception:
             continue
         if agent_id <= 0 or not is_active_summoning_stone_ally(agent_id):
             continue
         if excluded_names:
-            try:
-                npc_name = str(Agent.GetNameByID(agent_id) or "").strip().casefold()
-            except Exception:
-                npc_name = ""
+            npc_name = str(Agent.GetNameByID(agent_id) or "").strip().casefold()
             if npc_name in excluded_names or any(
                 npc_name.startswith(excluded_name + " ")
-                or npc_name.startswith(excluded_name + " [")
                 for excluded_name in excluded_names
             ):
                 continue
@@ -909,49 +861,3 @@ def has_active_party_summon(
 
     return False
 
-
-def summon_detection_diagnostics(max_agents: int = 10) -> list[str]:
-    """Concise live-game probe for failed summoning-stone detection.
-
-    Reports only agent numbers and flags (no player names, email or account
-    identifiers). This is called sparingly by SummoningStonePartyService.
-    """
-    from .Agent import Agent
-    candidate_ids, counts, errors = _summon_scan_candidates()
-    lines = [f"scan={_SUMMON_SCAN_VERSION}; arrays={counts}; unique={len(candidate_ids)}"]
-    for key, error in errors.items():
-        lines.append(f"{key} read error: {error}")
-    def _safe(method, aid, default="?"):
-        try:
-            val = method(aid)
-            return val if val is not None else default
-        except Exception as exc:
-            return "ERR:" + type(exc).__name__
-    candidates = []
-    for aid in candidate_ids:
-        alive = _safe(Agent.IsAlive, aid, False)
-        allegiance = _safe(Agent.GetAllegiance, aid)
-        allegiance_num = allegiance[0] if isinstance(allegiance, (tuple, list)) and allegiance else allegiance
-        npc = _safe(Agent.IsNPC, aid, False)
-        login = _safe(Agent.GetLoginNumber, aid, -1)
-        model_id = _safe(Agent.GetModelID, aid, -1)
-        owner_id = _safe(Agent.GetOwnerID, aid, 0)
-        party_visible = _safe(Agent.CanBeViewedInPartyWindow, aid, False)
-        spawned = _safe(Agent.IsSpawned, aid, False)
-        type_map = _safe(Agent.GetTypeMap, aid, 0)
-        npc_flags = _safe(Agent.GetNPCFlags, aid, -1)
-        # Show promising allies first rather than unrelated monsters/players.
-        likely = (int(allegiance_num) in (4, 6) if isinstance(allegiance_num, int) else False)
-        known = isinstance(model_id, int) and model_id in KNOWN_SUMMONING_STONE_CREATURE_MODEL_IDS
-        interesting = (bool(npc) and bool(alive) and (likely or bool(party_visible) or bool(owner_id))) or known
-        if interesting:
-            recognized = is_active_summoning_stone_ally(aid)
-            npc_name = _safe(Agent.GetNameByID, aid, "") if npc else ""
-            candidates.append((int(bool(known))*3 + int(likely)*2 + int(bool(party_visible)),
-                               f"id={aid} model={model_id} name={str(npc_name)[:60]!r} alive={alive} allegiance={allegiance_num} npc={npc} "
-                               f"login={login} spawned={spawned} party={party_visible} type={type_map} "
-                               f"flags={npc_flags} owner={owner_id} recognized={recognized}"))
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    lines.append(f"interesting_agents={len(candidates)}; showing={min(len(candidates), max_agents)}")
-    lines.extend(line for _, line in candidates[:max(0, max_agents)])
-    return lines
